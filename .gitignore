@@ -1,0 +1,10 @@
+.venv/
+.testenv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+*.zip
+.env*
+.latest/

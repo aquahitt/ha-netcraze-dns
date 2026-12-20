@@ -1,0 +1,61 @@
+{
+  "title": "Netcraze DNS Monitor",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add hostname",
+        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.",
+        "data": {
+          "router": "Router LAN IPv4",
+          "tls": "HTTPS for router (trusted certificate)",
+          "username": "Router username",
+          "password": "Router password",
+          "hostname": "Hostname without scheme or path",
+          "scheme": "Website protocol",
+          "port": "Website port (0 for default)",
+          "path": "Probe path",
+          "marker": "Required text in first 64 KiB",
+          "asset": "Additional asset path such as /app.js",
+          "candidates": "Fallback IPv4 addresses, comma-separated",
+          "avoid": "Exclusions (domains, IPv4, CIDRs), comma-separated",
+          "interval": "Check interval in minutes",
+          "discover": "Discover addresses via Google and Cloudflare DNS",
+          "follow": "Replace healthy IP if no longer a candidate",
+          "apply": "Automatically update and save router DNS"
+        }
+      }
+    },
+    "error": {
+      "invalid_input": "Check addresses, hostname, paths and exclusions. Manual mode needs an IPv4 list.",
+      "invalid_auth": "Router authentication failed.",
+      "cannot_connect": "Check router address, HTTPS and access to show dns-proxy."
+    },
+    "abort": {
+      "already_configured": "This hostname is already configured on this router."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Checks and updates",
+        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.",
+        "data": {
+          "scheme": "Website protocol",
+          "port": "Website port (0 for default)",
+          "path": "Probe path",
+          "marker": "Required text in first 64 KiB",
+          "asset": "Additional asset path such as /app.js",
+          "candidates": "Fallback IPv4 addresses, comma-separated",
+          "avoid": "Exclusions (domains, IPv4, CIDRs), comma-separated",
+          "interval": "Check interval in minutes",
+          "discover": "Discover addresses via Google and Cloudflare DNS",
+          "follow": "Replace healthy IP if no longer a candidate",
+          "apply": "Automatically update and save router DNS"
+        }
+      }
+    },
+    "error": {
+      "invalid_input": "Check addresses, hostname, paths and exclusions. Manual mode needs an IPv4 list."
+    }
+  }
+}

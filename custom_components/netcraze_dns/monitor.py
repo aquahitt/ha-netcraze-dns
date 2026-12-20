@@ -1,0 +1,234 @@
+"""Select a working address, stage the change, verify DNS and roll back on failure."""
+
+import asyncio
+import re
+from ipaddress import IPv4Address, IPv4Network
+
+import aiohttp
+import dns.asyncquery
+import dns.exception
+import dns.flags
+import dns.message
+import dns.rcode
+import dns.rdatatype
+
+from .router import Router, RouterError, address, name, router_address, router_session
+
+DOH = ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query")
+NETWORK_ERRORS = (
+    OSError,
+    TimeoutError,
+    aiohttp.ClientError,
+    dns.exception.DNSException,
+    ValueError,
+)
+
+
+def items(text):
+    return (
+        list(dict.fromkeys(re.split(r"[\s,]+", text.strip()))) if text.strip() else []
+    )
+
+
+def validate(c):
+    router = router_address(c["router"])
+    host = name(c["hostname"])
+    if not 0 <= c.get("port", 0) <= 65535:
+        raise ValueError
+    if c["scheme"] not in ("http", "https"):
+        raise ValueError
+    for path in (c["path"], c.get("asset", "")):
+        if path and (
+            not path.startswith("/")
+            or path.startswith("//")
+            or re.search(r"[\s\\#]", path)
+        ):
+            raise ValueError
+    ips = items(c.get("candidates", ""))
+    conflicts = items(c.get("avoid", ""))
+    if len(ips) > 32 or len(conflicts) > 32 or (not c["discover"] and not ips):
+        raise ValueError
+    for ip in ips:
+        if address(ip, local=True) == router:
+            raise ValueError
+    for item in conflicts:
+        try:
+            IPv4Network(item)
+        except ValueError:
+            if name(item) == host:
+                raise ValueError from None
+    if c["discover"] and host.endswith((".local", ".lan", ".internal", ".home.arpa")):
+        raise ValueError
+
+
+async def router_dns(router, host):
+    query = dns.message.make_query(name(host) + ".", "A")
+    reply = await dns.asyncquery.udp(query, router, timeout=4)
+    if reply.flags & dns.flags.TC:
+        reply = await dns.asyncquery.tcp(query, router, timeout=4)
+    if reply.rcode() != dns.rcode.NOERROR:
+        raise RouterError
+    return {
+        item.address
+        for rr in reply.answer
+        if rr.rdtype == dns.rdatatype.A
+        for item in rr
+    }
+
+
+async def discover(session, host):
+    async def fetch(url):
+        result = []
+        try:
+            async with session.get(
+                url,
+                params={"name": host, "type": "A"},
+                headers={"Accept": "application/dns-json"},
+                allow_redirects=False,
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                body = await resp.json(content_type=None)
+                if not isinstance(body, dict) or body.get("Status") != 0:
+                    return []
+                for item in body.get("Answer", []):
+                    if item.get("type") == 1:
+                        try:
+                            result.append(address(item["data"]))
+                        except ValueError:
+                            continue
+        except (*NETWORK_ERRORS, KeyError, TypeError, AttributeError):
+            return []
+        return result
+
+    answers = await asyncio.gather(*(fetch(url) for url in DOH))
+    return list(dict.fromkeys(ip for group in answers for ip in group))[:16]
+
+
+async def probe(session, c, ip):
+    """Connect to the candidate itself. Host and TLS identity stay on the hostname."""
+    host = name(c["hostname"])
+    scheme = c["scheme"]
+    port = c.get("port", 0) or (443 if scheme == "https" else 80)
+    authority = host if port == (443 if scheme == "https" else 80) else f"{host}:{port}"
+    for path, marker in (
+        (c["path"] or "/", c.get("marker", "")),
+        (c.get("asset", ""), ""),
+    ):
+        if not path:
+            continue
+        try:
+            async with session.get(
+                f"{scheme}://{ip}:{port}{path}",
+                headers={"Host": authority},
+                server_hostname=host if scheme == "https" else None,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status != 200:
+                    return False
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(8192):
+                    data.extend(chunk)
+                    if not marker or marker.encode() in data or len(data) >= 65536:
+                        break
+                if not data or marker.encode() not in data:
+                    return False
+        except NETWORK_ERRORS:
+            return False
+    return True
+
+
+async def transaction(router, old, new, verify):
+    """Never overwrite an unrelated concurrent edit or blindly replay a failed write."""
+    saving = False
+    try:
+        await router.replace(old, new)
+        if not await verify(new) or await router.current() != new:
+            raise RouterError
+        saving = True
+        await router.save()
+        return "updated"
+    except (Exception, asyncio.CancelledError) as error:
+        try:
+            current = await router.current()
+            if current != old:
+                if current not in (None, new):
+                    raise RouterError
+                await router.replace(current, old)
+            if await router.current() != old:
+                raise RouterError
+            if saving:
+                await router.save()
+            result = "rolled_back"
+        except Exception:  # Last resort: preserve an explicit recovery alarm.
+            result = "rollback_failed"
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        return result
+
+
+async def check(c, router, web):
+    host = name(c["hostname"])
+    old = await router.current()
+    result = {"current_ip": old, "candidate_ip": None}
+    manual = items(c.get("candidates", ""))
+    if old and (
+        old == c["router"] or (not IPv4Address(old).is_global and old not in manual)
+    ):
+        return result | {"status": "protected"}
+    excluded = []
+    for item in items(c.get("avoid", "")):
+        try:
+            excluded.append(IPv4Network(item))
+        except ValueError:
+            resolved = await router_dns(c["router"], item)
+            if not resolved:
+                raise RouterError from None
+            excluded.extend(IPv4Network(ip) for ip in resolved)
+
+    def allowed(ip):
+        return not any(IPv4Address(ip) in block for block in excluded)
+
+    async def verify(ip):
+        return await router_dns(c["router"], host) == {ip} and await probe(web, c, ip)
+
+    healthy = bool(old and allowed(old) and await verify(old))
+    # One transient failure on a working address must not trigger flash writes.
+    if old and allowed(old) and not healthy:
+        healthy = await verify(old)
+    if healthy and not c.get("follow", False):
+        return result | {"status": "healthy"}
+    learned = await discover(web, host) if c["discover"] else []
+    choices = list(dict.fromkeys(manual + learned))
+    if healthy and (old in choices or not choices):
+        return result | {"status": "healthy"}
+    for ip in choices:
+        if ip == old or not allowed(ip) or not await probe(web, c, ip):
+            continue
+        result["candidate_ip"] = ip
+        if not c["apply"]:
+            return result | {"status": "proposed"}
+        if await router.current() != old:
+            return result | {"status": "changed_externally"}
+        state = await transaction(router, old, ip, verify)
+        if state == "updated":
+            result["current_ip"] = ip
+        elif state == "rollback_failed":
+            result["current_ip"] = None
+        return result | {"status": state}
+    return result | {"status": "no_candidate"}
+
+
+async def run(c):
+    validate(c)
+    async with (
+        router_session() as private,
+        aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=aiohttp.ClientTimeout(total=6),
+            trust_env=False,
+        ) as web,
+    ):
+        router = Router(private, c)
+        await router.login(c["username"], c["password"])
+        return await check(c, router, web)
