@@ -11,7 +11,7 @@ from custom_components.netcraze_dns.router import (
     Router,
     RouterError,
     router_session,
-    static_ip,
+    static_ips,
 )
 
 OLD = "1.1.1.1"
@@ -75,14 +75,13 @@ def test_private_manual():
 
 
 def test_system_profile():
-    assert static_ip(reply(OLD), HOST) == OLD
-    assert static_ip(reply(None), HOST) is None
+    assert static_ips(reply(OLD), HOST) == (OLD,)
+    assert static_ips(reply(None), HOST) == ()
     with pytest.raises(RouterError):
-        static_ip({}, HOST)
+        static_ips({}, HOST)
     multi = reply(OLD)
     multi["proxy-status"][0]["proxy-config"] += f"static_a = {HOST} {NEW} 0"
-    with pytest.raises(RouterError):
-        static_ip(multi, HOST)
+    assert static_ips(multi, HOST) == (OLD, NEW)
 
 
 class Fake:
@@ -92,12 +91,14 @@ class Fake:
         self.changes = []
 
     async def current(self):
-        return self.ip
+        return (self.ip,) if self.ip else ()
 
     async def replace(self, old, new):
-        assert self.ip == old
-        self.ip = new
-        self.changes.append(new)
+        assert await self.current() == old
+        self.ip = new[0] if new else None
+        self.changes.append(self.ip)
+        self.recoverable = (new,)
+        return new
 
     async def save(self):
         self.saved.append(self.ip)
@@ -171,7 +172,7 @@ async def test_rollback(fake):
 @pytest.mark.asyncio
 async def test_failed_save(fake):
     fake.save = AsyncMock(side_effect=[TimeoutError, None])
-    result = await m.transaction(fake, OLD, NEW, AsyncMock(return_value=True))
+    result = await m.transaction(fake, (OLD,), (NEW,), AsyncMock(return_value=True))
     assert result == "rolled_back" and fake.ip == OLD and fake.save.await_count == 2
 
 
@@ -181,7 +182,7 @@ async def test_external_edit_not_overwritten(fake):
         fake.ip = "9.9.9.9"
         return False
 
-    assert await m.transaction(fake, OLD, NEW, external) == "rollback_failed"
+    assert await m.transaction(fake, (OLD,), (NEW,), external) == "rollback_failed"
     assert fake.ip == "9.9.9.9"
 
 
@@ -237,8 +238,10 @@ async def test_protocol():
     replies = iter(
         [
             reply(OLD),
+            reply(OLD),
             ok,
-            reply(None),
+            reply(OLD + " 0\nstatic_a = example.org " + NEW),
+            reply(OLD + " 0\nstatic_a = example.org " + NEW),
             ok,
             reply(NEW),
             ok,
@@ -269,15 +272,17 @@ async def test_protocol():
         router = Router(private, CONFIG)
         router.base = str(server.make_url("/")).rstrip("/")
         await router.login("user", "fixture")
-        await router.replace(OLD, NEW)
+        await router.replace((OLD,), (NEW,))
         await router.save()
         with pytest.raises(RouterError):
             await router.save()
-        assert calls[:6] == [
+        assert calls[:8] == [
             "show dns-proxy",
-            "no ip host example.org 1.1.1.1",
             "show dns-proxy",
             "ip host example.org 8.8.8.8",
+            "show dns-proxy",
+            "show dns-proxy",
+            "no ip host example.org 1.1.1.1",
             "show dns-proxy",
             "system configuration save",
         ]
@@ -307,11 +312,12 @@ async def test_recover_between_remove_and_add(fake):
     real = fake.replace
 
     async def replace(old, new):
-        if new == NEW:
+        if new == (NEW,):
+            fake.recoverable = ((),)
             fake.ip = None
             raise TimeoutError
-        await real(old, new)
+        return await real(old, new)
 
     fake.replace = replace
-    assert await m.transaction(fake, OLD, NEW, AsyncMock()) == "rolled_back"
+    assert await m.transaction(fake, (OLD,), (NEW,), AsyncMock()) == "rolled_back"
     assert fake.ip == OLD and not fake.saved

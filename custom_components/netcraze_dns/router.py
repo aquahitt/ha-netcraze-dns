@@ -50,7 +50,7 @@ def router_address(value):
     return str(ip)
 
 
-def static_ip(reply, host):
+def static_ips(reply, host):
     """Read only System static_a lines, never infer state from dynamic DNS."""
     profiles = reply.get("proxy-status")
     if not isinstance(profiles, list):
@@ -74,9 +74,9 @@ def static_ip(reply, host):
             if len(fields) < 2:
                 raise RouterError
             found.append(address(fields[1], local=True))
-    if len(found) > 1:
+    if len(set(found)) != len(found) or len(found) > 64:
         raise RouterError
-    return found[0] if found else None
+    return tuple(found)
 
 
 class Router:
@@ -126,23 +126,29 @@ class Router:
         return data
 
     async def current(self):
-        return static_ip(await self._execute("show dns-proxy"), self.host)
+        return static_ips(await self._execute("show dns-proxy"), self.host)
 
     async def replace(self, expected, new):
-        if new is not None:
-            new = address(new, local=True)
-        if await self.current() != expected:
+        """Add first, then remove stale entries. Journal only the in-flight step."""
+        target = tuple(address(ip, local=True) for ip in new)
+        state = await self.current()
+        if state != expected:
             raise RouterError
-        if expected is not None:
-            await self._execute(
-                f"no ip host {self.host} {address(expected, local=True)}"
-            )
-            if await self.current() is not None:
-                raise RouterError
-        if new is not None:
-            await self._execute(f"ip host {self.host} {new}")
-        if await self.current() != new:
-            raise RouterError
+        for adding, ips in ((True, target), (False, expected)):
+            for ip in ips:
+                if (ip in state) == adding or (not adding and ip in target):
+                    continue
+                if await self.current() != state:
+                    raise RouterError
+                after = (*state, ip) if adding else tuple(x for x in state if x != ip)
+                self.recoverable = (state, after)
+                prefix = "" if adding else "no "
+                await self._execute(f"{prefix}ip host {self.host} {ip}")
+                state = await self.current()
+                if set(state) != set(after):
+                    raise RouterError
+                self.recoverable = (state,)
+        return state
 
     async def save(self):
         await self._execute("system configuration save")

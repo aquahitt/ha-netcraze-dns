@@ -2,9 +2,9 @@
   "title": "Netcraze DNS Monitor",
   "config": {
     "step": {
-      "user": {
+      "domain": {
         "title": "Add hostname",
-        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.",
+        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
         "data": {
           "router": "Router LAN IPv4",
           "tls": "HTTPS for router (trusted certificate)",
@@ -16,12 +16,21 @@
           "path": "Probe path",
           "marker": "Required text in first 64 KiB",
           "asset": "Additional asset path such as /app.js",
-          "candidates": "Fallback IPv4 addresses, comma-separated",
+          "candidates": "Preferred IPv4 addresses, comma-separated",
           "avoid": "Exclusions (domains, IPv4, CIDRs), comma-separated",
           "interval": "Check interval in minutes",
           "discover": "Discover addresses via Google and Cloudflare DNS",
           "follow": "Replace healthy IP if no longer a candidate",
-          "apply": "Automatically update and save router DNS"
+          "apply": "Automatically update and save router DNS",
+          "max_active": "Maximum simultaneous IPv4 records (1–32)",
+          "strict_dns": "Require all pinned addresses in one DNS response"
+        }
+      },
+      "connection": {
+        "title": "Add hostname",
+        "description": "Choose an entry to copy its router connection and credentials only. Leave ＋ for a new connection. Each domain has independent settings.",
+        "data": {
+          "connection": "Router connection"
         }
       }
     },
@@ -38,19 +47,21 @@
     "step": {
       "init": {
         "title": "Checks and updates",
-        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.",
+        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
         "data": {
           "scheme": "Website protocol",
           "port": "Website port (0 for default)",
           "path": "Probe path",
           "marker": "Required text in first 64 KiB",
           "asset": "Additional asset path such as /app.js",
-          "candidates": "Fallback IPv4 addresses, comma-separated",
+          "candidates": "Preferred IPv4 addresses, comma-separated",
           "avoid": "Exclusions (domains, IPv4, CIDRs), comma-separated",
           "interval": "Check interval in minutes",
           "discover": "Discover addresses via Google and Cloudflare DNS",
           "follow": "Replace healthy IP if no longer a candidate",
-          "apply": "Automatically update and save router DNS"
+          "apply": "Automatically update and save router DNS",
+          "max_active": "Maximum simultaneous IPv4 records (1–32)",
+          "strict_dns": "Require all pinned addresses in one DNS response"
         }
       }
     },

@@ -60,3 +60,46 @@ async def test_coordinator_and_entities(tmp_path, monkeypatch):
     assert run.await_count == 2
     await entry.runtime_data.async_shutdown()
     await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_add_another_domain(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from custom_components.netcraze_dns.router import Router
+
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    flow = NetcrazeFlow()
+    flow.hass = hass
+    entry = SimpleNamespace(
+        entry_id="example",
+        title="example.org",
+        disabled_by=None,
+        data=dict(
+            router="192.168.0.1",
+            tls=False,
+            username="fixture",
+            password="fixture-secret",
+            apply=True,
+            candidates="1.1.1.1",
+        ),
+    )
+    monkeypatch.setattr(flow, "_async_current_entries", lambda: [entry])
+    monkeypatch.setattr(flow, "async_set_unique_id", AsyncMock())
+    monkeypatch.setattr(flow, "_abort_if_unique_id_configured", lambda: None)
+    monkeypatch.setattr(Router, "login", AsyncMock())
+    monkeypatch.setattr(Router, "current", AsyncMock(return_value=()))
+    assert (await flow.async_step_user())["step_id"] == "connection"
+    form = await flow.async_step_connection({"connection": "example"})
+    assert "fixture-secret" not in str(form)
+    data = form["data_schema"](
+        dict(hostname="VIDEO.example.org.", max_active=2, candidates="8.8.8.8,9.9.9.9")
+    )
+    assert not data["apply"] and "password" not in data
+    result = await flow.async_step_domain(data)
+    assert result["data"]["password"] == "fixture-secret"
+    assert result["title"] == "video.example.org"
+    assert result["data"]["candidates"] == data["candidates"]
+    flow.async_set_unique_id.assert_awaited_once_with("192.168.0.1_video.example.org")
+    await hass.async_stop(force=True)

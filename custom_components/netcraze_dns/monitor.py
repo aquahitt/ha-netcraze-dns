@@ -33,6 +33,8 @@ def items(text):
 def validate(c):
     router = router_address(c["router"])
     host = name(c["hostname"])
+    if not 1 <= c.get("max_active", 1) <= 32:
+        raise ValueError
     if not 0 <= c.get("port", 0) <= 65535:
         raise ValueError
     if c["scheme"] not in ("http", "https"):
@@ -142,8 +144,13 @@ async def transaction(router, old, new, verify):
     """Never overwrite an unrelated concurrent edit or blindly replay a failed write."""
     saving = False
     try:
-        await router.replace(old, new)
-        if not await verify(new) or await router.current() != new:
+        router.recoverable = (old,)
+        written = await router.replace(old, new)
+        if (
+            set(written) != set(new)
+            or not await verify(written)
+            or await router.current() != written
+        ):
             raise RouterError
         saving = True
         await router.save()
@@ -152,9 +159,13 @@ async def transaction(router, old, new, verify):
         try:
             current = await router.current()
             if current != old:
-                if current not in (None, new):
+                if current not in router.recoverable:
                     raise RouterError
-                await router.replace(current, old)
+                restored = await router.replace(current, old)
+                # Hopper can return only the last record. Restore ordering too.
+                if restored != old and set(restored) == set(old) and old:
+                    first = await router.replace(restored, old[:1])
+                    await router.replace(first, old)
             if await router.current() != old:
                 raise RouterError
             if saving:
@@ -170,10 +181,19 @@ async def transaction(router, old, new, verify):
 async def check(c, router, web):
     host = name(c["hostname"])
     old = await router.current()
-    result = {"current_ip": old, "candidate_ip": None}
+    limit = c.get("max_active", 1)
+    result = {
+        "current_ips": list(old),
+        "candidate_ips": [],
+        "current_ip": old[0] if old else None,
+        "candidate_ip": None,
+        "dns_ips": [],
+        "max_active": limit,
+    }
     manual = items(c.get("candidates", ""))
-    if old and (
-        old == c["router"] or (not IPv4Address(old).is_global and old not in manual)
+    if (len(old) > 1 and "max_active" not in c) or any(
+        ip == c["router"] or (not IPv4Address(ip).is_global and ip not in manual)
+        for ip in old
     ):
         return result | {"status": "protected"}
     excluded = []
@@ -189,34 +209,56 @@ async def check(c, router, web):
     def allowed(ip):
         return not any(IPv4Address(ip) in block for block in excluded)
 
-    async def verify(ip):
-        return await router_dns(c["router"], host) == {ip} and await probe(web, c, ip)
+    async def dns_matches(ips):
+        answers = await router_dns(c["router"], host)
+        result["dns_ips"] = sorted(answers)
+        return bool(answers) and (
+            answers == set(ips) if c.get("strict_dns") else answers.issubset(ips)
+        )
 
-    healthy = bool(old and allowed(old) and await verify(old))
-    # One transient failure on a working address must not trigger flash writes.
-    if old and allowed(old) and not healthy:
-        healthy = await verify(old)
-    if healthy and not c.get("follow", False):
-        return result | {"status": "healthy"}
-    learned = await discover(web, host) if c["discover"] else []
-    choices = list(dict.fromkeys(manual + learned))
-    if healthy and (old in choices or not choices):
-        return result | {"status": "healthy"}
-    for ip in choices:
-        if ip == old or not allowed(ip) or not await probe(web, c, ip):
-            continue
-        result["candidate_ip"] = ip
-        if not c["apply"]:
-            return result | {"status": "proposed"}
-        if await router.current() != old:
-            return result | {"status": "changed_externally"}
-        state = await transaction(router, old, ip, verify)
-        if state == "updated":
-            result["current_ip"] = ip
-        elif state == "rollback_failed":
-            result["current_ip"] = None
-        return result | {"status": state}
-    return result | {"status": "no_candidate"}
+    async def verify(ips):
+        if not await dns_matches(ips):
+            return False
+        for ip in ips:
+            if not await probe(web, c, ip):
+                return False
+        return True
+
+    healthy = []
+    for ip in old:
+        if allowed(ip) and (await probe(web, c, ip) or await probe(web, c, ip)):
+            healthy.append(ip)
+    follow = c.get("follow", False)
+    choices = manual.copy()
+    if c["discover"] and (follow or len(healthy) < limit):
+        choices.extend(await discover(web, host))
+    target = [ip for ip in healthy if not follow or not choices or ip in choices][
+        :limit
+    ]
+    for ip in dict.fromkeys(choices):
+        if len(target) >= limit:
+            break
+        if ip not in old and allowed(ip) and await probe(web, c, ip):
+            target.append(ip)
+    if not target:
+        return result | {"status": "no_candidate"}
+    if set(target) == set(old):
+        matches = await dns_matches(old) or await dns_matches(old)
+        return result | {"status": "healthy" if matches else "dns_mismatch"}
+    result.update(candidate_ips=target, candidate_ip=target[0])
+    if not c["apply"]:
+        return result | {"status": "proposed"}
+    if await router.current() != old:
+        return result | {"status": "changed_externally"}
+    state = await transaction(router, old, tuple(target), verify)
+    if state == "updated":
+        actual = router.recoverable[-1]
+        result.update(current_ips=list(actual), current_ip=actual[0])
+    elif state == "rollback_failed":
+        result.update(current_ips=None, current_ip=None, dns_ips=None)
+    else:
+        result["dns_ips"] = None
+    return result | {"status": state}
 
 
 async def run(c):
