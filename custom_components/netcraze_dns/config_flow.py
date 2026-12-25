@@ -7,11 +7,19 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
+from homeassistant.util import dt as dt_util
 
 from . import DOMAIN, router_guard
-from .monitor import NETWORK_ERRORS, ExclusionError, run, validate
+from .monitor import (
+    NETWORK_ERRORS,
+    ExclusionError,
+    can_apply_once,
+    run,
+    supports_reserve,
+    validate,
+)
 from .router import LoginError, Router, RouterError, name, router_session
-from .summary import describe, details, dns_text, explanation
+from .summary import describe, details, dns_text, explanation, reserve_hint
 
 
 class SourceError(ValueError):
@@ -366,6 +374,8 @@ class DNSOptions(config_entries.OptionsFlow):
         choices = []
         if entry.state is config_entries.ConfigEntryState.LOADED:
             choices.append("inspect")
+            if supports_reserve({**entry.data, **entry.options}):
+                choices.append("reserve")
             if not entry.options.get("apply", entry.data["apply"]):
                 choices.append("apply_once")
         choices.append("settings")
@@ -418,6 +428,31 @@ class DNSOptions(config_entries.OptionsFlow):
             return self.async_abort(reason="stale")
         return self._result(await coordinator.manual())
 
+    async def async_step_reserve(self, user_input=None):
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        if (
+            coordinator is None
+            or not self._current(coordinator)
+            or not supports_reserve(coordinator.settings)
+        ):
+            return self.async_abort(reason="stale")
+        data = await coordinator.reserve()
+        ru = self.hass.config.language.startswith("ru")
+        return self.async_show_form(
+            step_id="reserve_result",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "host": coordinator.settings["hostname"],
+                "time": dt_util.now().isoformat(timespec="seconds"),
+                "status": data["status"],
+                "checks": details(data, ru),
+                "action": reserve_hint(data, ru),
+            },
+        )
+
+    async def async_step_reserve_result(self, user_input=None):
+        return self.async_create_entry(title="", data=self.config_entry.options)
+
     async def async_step_apply_once(self, user_input=None):
         coordinator = getattr(self.config_entry, "runtime_data", None)
         if (
@@ -427,11 +462,7 @@ class DNSOptions(config_entries.OptionsFlow):
         ):
             return self.async_abort(reason="stale")
         data = await coordinator.manual()
-        if (
-            data["status"] != "proposed"
-            or data["writes_paused"]
-            or data["dns_status"] == "error"
-        ):
+        if not can_apply_once(data):
             return self._result(data)
         self._offer = (coordinator, _evidence(data), monotonic() + 300)
         self._confirm_info = {

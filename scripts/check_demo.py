@@ -46,6 +46,24 @@ def check(browser, url, width):
     assert page.inner_text("#status") == "healthy"
     page.click("#reset")
     assert page.input_value("#source") == "manual"
+    page.click("[data-case=reserve]")
+    page.click("#test-reserve")
+    assert page.inner_text("#status") == "healthy" and "404" in page.inner_text(
+        "#probe2"
+    )
+    assert page.inner_text("#dns") == "10.0.0.11" and not page.is_visible("#apply")
+    page.select_option("#source", "mixed")
+    assert not page.is_visible("#test-reserve")
+    page.click("#reset")
+    page.click("[data-case=incident]")
+    page.check("#alerts")
+    assert "10:30" in page.inner_text("#timeline")
+    page.fill("#interval", "15")
+    page.fill("#threshold", "1")
+    assert "09:15" in page.inner_text("#timeline") and "09:30" in page.inner_text(
+        "#timeline"
+    )
+    page.click("#reset")
     for case, status in [
         ("ok", "healthy"),
         ("paused", "rollback_failed"),

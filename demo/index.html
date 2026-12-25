@@ -30,11 +30,11 @@
         >
       </nav>
     </header>
-    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.4.0</div>
-    <h1>Как Home Assistant подберёт замену IP?</h1>
+    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.5.0</div>
+    <h1>Сработает ли запасной IP?</h1>
     <p>
-      Подставьте свои адреса или оставьте пример. Выберите сценарий и
-      посмотрите, что предложит Home Assistant.
+      Проверьте запасной адрес без переключения или посмотрите, когда Home
+      Assistant сообщит о доступной замене.
     </p>
     <p class="note">
       <strong>Только симуляция.</strong> Демо не отправляет и не сохраняет
@@ -120,6 +120,8 @@
       <section id="simulation">
         <h2><small>02</small> Выберите сценарий</h2>
         <div id="cases" role="group" aria-label="Сценарий">
+          <button data-case="reserve">Проверка резерва</button>
+          <button data-case="incident">Замена появилась</button>
           <button data-case="ok">Всё работает</button>
           <button data-case="fail">Отказ IP</button>
           <button data-case="down">Оба недоступны</button>
@@ -145,7 +147,11 @@
             </div>
             <p id="reason"></p>
             <p id="mode"></p>
+            <button id="test-reserve" class="primary" hidden>
+              Проверить запасной IP
+            </button>
             <div id="notice"></div>
+            <ol id="timeline" hidden></ol>
             <button id="recover" class="primary" hidden>
               Смоделировать успешный вход
             </button>

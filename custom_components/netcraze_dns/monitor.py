@@ -3,6 +3,7 @@
 import asyncio
 import re
 import ssl
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 from typing import NamedTuple
@@ -420,7 +421,21 @@ async def check(c, router, web, guard, *, preview=False, approve=None):
     return finish(state)
 
 
-async def run(c, guard, *, preview=False, approve=None):
+def can_apply_once(data):
+    return (
+        data["status"] == "proposed"
+        and not data.get("automatic")
+        and not data.get("writes_paused")
+        and data.get("dns_status") != "error"
+    )
+
+
+def supports_reserve(c):
+    return c.get("discover") is False and c.get("max_active", 1) == 1
+
+
+@asynccontextmanager
+async def _connections(c):
     validate(c)
     async with (
         router_session() as private,
@@ -432,4 +447,43 @@ async def run(c, guard, *, preview=False, approve=None):
     ):
         router = Router(private, c)
         await router.login(c["username"], c["password"])
+        yield router, web
+
+
+async def run(c, guard, *, preview=False, approve=None):
+    async with _connections(c) as (router, web):
         return await check(c, router, web, guard, preview=preview, approve=approve)
+
+
+async def check_reserve(c):
+    """Read-only probe of one eligible manual alternative, never a selection plan."""
+    if not supports_reserve(c):
+        return {"status": "unsupported"}
+    async with _connections(c) as (router, web):
+        old = await router.current()
+        if len(old) != 1:
+            return {"status": "records"}
+        primary = old[0]
+        manual = items(c["candidates"])
+        if primary == c["router"] or (
+            not IPv4Address(primary).is_global and primary not in manual
+        ):
+            return {"status": "protected"}
+        excluded = await _exclusions(c)
+        result = {"_checks": []}
+        if not await _check_ip(web, c, excluded, result, primary, "current"):
+            return dict(result, status="primary_failed")
+        try:
+            answers = await router_dns(c["router"], c["hostname"])
+        except (RouterError, *NETWORK_ERRORS):
+            return dict(result, status="dns_error")
+        if answers != {primary}:
+            return dict(result, status="dns_mismatch")
+        for ip in manual:
+            if ip == primary or any(IPv4Address(ip) in network for network in excluded):
+                continue
+            ok = await _check_ip(web, c, excluded, result, ip, "reserve")
+            if await router.current() != old:
+                return {"status": "changed"}
+            return dict(result, status="ready" if ok else "failed")
+        return dict(result, status="missing")

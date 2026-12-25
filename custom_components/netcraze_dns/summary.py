@@ -174,6 +174,7 @@ def describe(data, ru):
 
 def details(data, ru):
     roles = {
+        "reserve": "запасной" if ru else "reserve",
         "current": "сейчас" if ru else "current",
         "candidate": "кандидат" if ru else "candidate",
         "verify": "после записи" if ru else "after write",
@@ -195,3 +196,66 @@ def dns_text(data, ru):
         "error": ("ошибка запроса", "query failed"),
         "not_checked": ("нет актуальной проверки", "not checked"),
     }[data["dns_status"]][0 if ru else 1]
+
+
+_RESERVE_HINTS = {
+    "ready": (
+        "Запасной IP прошёл проверку с узла HA. Перед заменой адрес проверяется заново.",
+        "The reserve passed from HA. It will be checked again before switching.",
+    ),
+    "missing": (
+        "Нет другого разрешённого IPv4. Проверьте ручной список и исключения.",
+        "No other allowed IPv4. Review the manual list and exclusions.",
+    ),
+    "records": (
+        "Для проверки нужен один закреплённый IPv4.",
+        "Exactly one pinned IPv4 is required.",
+    ),
+    "primary_failed": (
+        "Основной IP не прошёл проверку. Откройте «Проверить без записи» для подбора замены.",
+        "The primary failed. Run the read-only check to look for a replacement.",
+    ),
+    "busy": (
+        "Роутер занят другой проверкой. Повторите позже.",
+        "Router busy with another check. Try again later.",
+    ),
+    "timeout": (
+        "Проверка не завершилась вовремя. Повторите позже.",
+        "The check timed out. Try again later.",
+    ),
+    "paused": (
+        "Запись приостановлена. Откройте «Исправления» в HA.",
+        "Writes paused. Open Repairs in HA.",
+    ),
+    "changed": (
+        "Запись изменилась во время проверки. Повторите проверку.",
+        "The record changed during the check. Check again.",
+    ),
+    "unsupported": (
+        "Выберите ручной ввод и лимит 1.",
+        "Use manual addresses and a limit of one.",
+    ),
+    "dns_error": (
+        "Не удалось запросить DNS роутера. Проверьте его доступность.",
+        "Check connectivity to the router DNS server.",
+    ),
+    "journal_error": (
+        "Проверьте доступ HA к журналу записи.",
+        "Check HA access to the write journal.",
+    ),
+    "router_error": (
+        "Не удалось прочитать настройки роутера. Проверьте подключение.",
+        "Cannot read router settings. Check connectivity.",
+    ),
+}
+
+
+def reserve_hint(data, ru):
+    status = data["status"]
+    if status == "failed":
+        return describe(dict(data, status="no_candidate"), ru)
+    if status == "exclusion_error":
+        return describe(dict(data, reason=status), ru)
+    if status in _RESERVE_HINTS:
+        return _RESERVE_HINTS[status][0 if ru else 1]
+    return describe(data, ru)

@@ -12,6 +12,31 @@ const ipv4 = (s) =>
     .split(".")
     .every((n) => /^(0|[1-9][0-9]{0,2})$/.test(n) && Number(n) <= 255);
 
+function timeline(minutes, threshold, alerts) {
+  const list = el("timeline");
+  list.hidden = !alerts;
+  list.replaceChildren();
+  if (!alerts) return;
+  const events = [
+    [threshold - 1, "Проблема · рабочей замены нет"],
+    [2 * threshold - 1, "Доступна разовая замена"],
+    [3 * threshold - 1, "Замена снова недоступна"],
+    [3 * threshold, "Основной IP снова отвечает"],
+  ];
+  for (const [step, message] of events) {
+    const total = 9 * 60 + step * minutes;
+    const days = Math.floor(total / 1440);
+    const time = [Math.floor(total / 60) % 24, total % 60]
+      .map((n) => String(n).padStart(2, "0"))
+      .join(":");
+    const row = document.createElement("li");
+    const stamp = document.createElement("strong");
+    stamp.textContent = time + (days ? " (+" + days + " дн.)" : "");
+    row.append(stamp, document.createTextNode(message));
+    list.append(row);
+  }
+}
+
 function render() {
   const [rawHost, current, backup] = ["domain", "current", "backup"].map((id) =>
     el(id).value.trim(),
@@ -69,6 +94,11 @@ function render() {
     btn.setAttribute("aria-pressed", btn.dataset.case === scenario),
   );
   if (error) return;
+  const reserve = scenario === "reserve";
+  const incident = scenario === "incident";
+  const tested = phase === "tested";
+  el("test-reserve").hidden = !reserve || source !== "manual" || tested;
+  el("timeline").hidden = true;
   const automatic = phase === "auto";
   const done = phase === "done" || (automatic && scenario === "fail");
   const auth = scenario === "auth";
@@ -82,6 +112,20 @@ function render() {
         "DNS обновлён.",
       ]
     : {
+        reserve: [
+          "healthy",
+          source !== "manual"
+            ? "Проверка запаса доступна только при источнике «Только вручную» и лимите 1."
+            : tested
+              ? "На запасном IP страница открылась, но файл вернул HTTP 404. Проверьте путь к файлу. Основной адрес и статус датчика не изменились."
+              : "Основной адрес работает. Запустите ручную проверку второго IP без изменения DNS.",
+          "Проверка запаса не вызывает оповещений.",
+        ],
+        incident: [
+          "healthy",
+          "Пример с 09:00. Сначала недоступны оба адреса. Затем запасной появляется и исчезает. Каждая ситуация держится ровно до порога оповещения. На следующей проверке основной IP восстанавливается.",
+          "Сообщения за один сбой",
+        ],
         ok: [
           "healthy",
           "С HA сайт доступен. Если на устройстве он не открывается, проверьте кэш, частный DNS и IPv6.",
@@ -118,17 +162,19 @@ function render() {
     "probe1",
     paused || auth || done
       ? "Нет проверки"
-      : scenario === "ok"
+      : scenario === "ok" || reserve || incident
         ? "HTTP 200"
         : "Тайм-аут",
   );
   show(
     "probe2",
-    paused || auth || scenario === "ok"
-      ? "Нет проверки"
-      : scenario === "down"
-        ? "Тайм-аут"
-        : "HTTP 200",
+    tested
+      ? "Файл · HTTP 404"
+      : paused || auth || reserve || incident || scenario === "ok"
+        ? "Нет проверки"
+        : scenario === "down"
+          ? "Тайм-аут"
+          : "HTTP 200",
   );
   show("reason", reason);
   const delay = minutes * (threshold - 1);
@@ -143,11 +189,11 @@ function render() {
             delay +
             " мин после первой ошибки · ";
   show("notice", alerts ? timing + alert : "Уведомления в HA выключены.");
-  const blocked = auth || paused;
+  const blocked = auth || paused || reserve || incident;
   const canAuto = scenario === "fail" || scenario === "ok";
   el("decisions").hidden = !checking || blocked;
   el("automatic").hidden = el("warning").hidden = !canAuto;
-  el("again").hidden = checking || phase === "review";
+  el("again").hidden = checking || phase === "review" || tested;
   el("recover").hidden = !auth;
   show(
     "mode",
@@ -161,13 +207,27 @@ function render() {
   );
   if (alerts && checking && !blocked)
     show("notice", "После добавления · " + el("notice").textContent);
+  if (reserve) {
+    show("mode", "Проверка с узла HA · без записи на роутере");
+    show("notice", "Ручная проверка запаса не меняет счётчик уведомлений.");
+  }
+  if (incident) {
+    show("mode", "Вверху показан итог после восстановления.");
+    show(
+      "notice",
+      alerts
+        ? "Уведомления за один сбой"
+        : "Включите уведомления в форме, чтобы увидеть время сообщений.",
+    );
+    timeline(minutes, threshold, alerts);
+  }
   el("result").dataset.status = status;
   for (const id of ["probe1", "probe2"]) {
     const probe = el(id);
     probe.dataset.outcome =
       probe.textContent === "HTTP 200"
         ? "success"
-        : probe.textContent === "Тайм-аут"
+        : probe.textContent === "Тайм-аут" || probe.textContent.includes("404")
           ? "timeout"
           : "idle";
   }
@@ -190,6 +250,10 @@ cases.forEach(
     }),
 );
 el("fields").oninput = () => change();
+el("test-reserve").onclick = () => {
+  change("tested");
+  el("host").focus();
+};
 el("apply").onclick = () => {
   change("review");
   el("confirm").focus();

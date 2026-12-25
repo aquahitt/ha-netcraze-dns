@@ -1,5 +1,6 @@
 """Netcraze DNS Monitor."""
 
+import asyncio
 import logging
 from datetime import timedelta
 from pathlib import Path
@@ -11,12 +12,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .guard import WriteGuard
-from .monitor import NETWORK_ERRORS, ExclusionError, run
+from .monitor import NETWORK_ERRORS, ExclusionError, check_reserve, run
 from .notifications import Notifications
 from .router import LoginError, RouterError, router_address
 from .summary import describe, explanation
 
 DOMAIN = "netcraze_dns"
+RESERVE_TIMEOUT = 20
 PLATFORMS = [Platform.SENSOR, Platform.BUTTON]
 _LOGGER = logging.getLogger(__name__)
 
@@ -77,6 +79,29 @@ class DNSCoordinator(DataUpdateCoordinator):
                     await self.notices.process(result, self.settings)
                 self.async_set_updated_data(result)
             return result
+
+    async def reserve(self):
+        """Do not queue optional checks or publish their results to the sensor."""
+        if self.guard.lock.locked():
+            return {"status": "busy"}
+        async with self.guard.lock:
+            try:
+                async with asyncio.timeout(RESERVE_TIMEOUT):
+                    await self.guard.load()
+                    if self.guard.pending is not None:
+                        return {"status": "paused"}
+                    return await check_reserve(self.settings)
+            except LoginError:
+                self.config_entry.async_start_reauth(self.hass)
+                return {"status": "invalid_auth"}
+            except ExclusionError:
+                return {"status": "exclusion_error"}
+            except TimeoutError:
+                return {"status": "timeout"}
+            except HomeAssistantError:
+                return {"status": "journal_error"}
+            except (RouterError, *NETWORK_ERRORS):
+                return {"status": "router_error"}
 
     async def _evaluate(self, *, preview=False, approve=None):
         guard = self.guard

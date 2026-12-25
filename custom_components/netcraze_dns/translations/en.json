@@ -28,7 +28,7 @@
         },
         "data_description": {
           "notify": "Report problems, proposals, updates and recovery. A separate blueprint supports mobile alerts.",
-          "notify_after": "Also applies to mobile alerts. At 30-minute intervals, a threshold of 2 waits one more check (30 minutes). Unconfirmed rollbacks alert immediately.",
+          "notify_after": "Applies to initial warnings and changes in replacement availability, including mobile alerts. Unconfirmed rollbacks alert immediately.",
           "ip_source": "Use manual only for private names. Both public modes can send the hostname to Google and Cloudflare.",
           "candidates": "Leave blank for public DNS only. Both other modes require at least one IPv4."
         }
@@ -84,7 +84,8 @@
         "menu_options": {
           "inspect": "Check without writing",
           "apply_once": "Apply proposal once",
-          "settings": "Domain settings and notifications"
+          "settings": "Domain settings and notifications",
+          "reserve": "Check reserve IP"
         }
       },
       "settings": {
@@ -109,7 +110,7 @@
         },
         "data_description": {
           "notify": "Report problems, proposals, updates and recovery. A separate blueprint supports mobile alerts.",
-          "notify_after": "Also applies to mobile alerts. At 30-minute intervals, a threshold of 2 waits one more check (30 minutes). Unconfirmed rollbacks alert immediately.",
+          "notify_after": "Applies to initial warnings and changes in replacement availability, including mobile alerts. Unconfirmed rollbacks alert immediately.",
           "ip_source": "Use manual only for private names. Both public modes can send the hostname to Google and Cloudflare.",
           "candidates": "Leave blank for public DNS only. Both other modes require at least one IPv4."
         }
@@ -124,6 +125,10 @@
       "result": {
         "title": "Check result · {status}",
         "description": "{notice}\n\n**{explanation}**  \n{action}\n\nOn router — {current}  \nPinned — {count}, limit — {limit}  \nDNS answer — {dns}  \nProposed — {target}\n\n**Checks from Home Assistant**\n\n{checks}"
+      },
+      "reserve_result": {
+        "title": "Reserve IP · {host}",
+        "description": "**{status}** · {time}\n\n{checks}\n\n{action}\n\nThis check does not change DNS or sensor state. Results apply to the HA host."
       }
     },
     "error": {

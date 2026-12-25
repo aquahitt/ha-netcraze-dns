@@ -104,6 +104,7 @@ async def test_menu_and_inspection(setup):
     s = setup
     assert (await s.flow.async_step_init())["menu_options"] == [
         "inspect",
+        "reserve",
         "apply_once",
         "settings",
     ]
@@ -282,7 +283,12 @@ def test_translation_keys_and_placeholders():
         strings
     )
     options = strings["options"]["step"]
-    assert set(options["init"]["menu_options"]) == {"settings", "apply_once", "inspect"}
+    assert set(options["init"]["menu_options"]) == {
+        "settings",
+        "apply_once",
+        "inspect",
+        "reserve",
+    }
     assert set(options["settings"]["data"]) == {str(k) for k in config_flow.fields({})}
     assert {"confirm", "result"} <= options.keys()
 
@@ -462,3 +468,257 @@ async def test_change_source_requires_consistent_list(setup):
     result = await flow.async_step_settings(values)
     assert result["data"]["discover"] and not result["data"]["candidates"]
     assert not setup.changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "issue,expected",
+    [
+        ("ok", "ready"),
+        ("asset", "failed"),
+        ("skip", "ready"),
+        ("excluded", "missing"),
+        ("primary", "primary_failed"),
+        ("empty", "records"),
+        ("multiple", "records"),
+        ("policy", "exclusion_error"),
+        ("dns", "dns_error"),
+        ("paused", "paused"),
+        ("lost", "changed"),
+    ],
+)
+async def test_reserve_read_only(setup, monkeypatch, issue, expected):
+    s = setup
+    co = s.entry.runtime_data
+    s.bad.clear()
+    if issue == "empty":
+        s.records = ()
+    if issue == "multiple":
+        s.records = (A, B)
+    if issue == "primary":
+        s.bad.add(A)
+    if issue == "skip":
+        s.excluded = {B}
+    if issue == "excluded":
+        s.excluded = {B, C}
+    if issue == "policy":
+        s.excluded = set()
+    if issue == "dns":
+        monkeypatch.setattr(
+            monitor, "router_dns", AsyncMock(side_effect=[s.excluded, TimeoutError()])
+        )
+    if issue == "paused":
+        await co.guard.begin("other.example.org", (A,), (B,))
+    if issue == "lost":
+        monkeypatch.setattr(Router, "current", AsyncMock(side_effect=[(A,), (C,)]))
+    old = co.data.copy()
+    old_alert = co.notices.state.copy()
+    calls = []
+    original = monitor.probe
+
+    async def probe(web, c, ip):
+        assert co.guard.lock.locked()
+        calls.append(ip)
+        if issue == "asset" and ip == B:
+            return monitor.Probe("asset", "http_status", 404)
+        return await original(web, c, ip)
+
+    monkeypatch.setattr(monitor, "probe", probe)
+    monkeypatch.setattr(monitor, "discover", AsyncMock(side_effect=AssertionError))
+    form = await s.flow.async_step_reserve()
+    assert form["step_id"] == "reserve_result"
+    info = form["description_placeholders"]
+    assert (
+        info["status"] == expected
+        and info["time"]
+        and "private-secret" not in str(info)
+    )
+    if issue == "asset":
+        assert "404" in info["checks"] and "Файл" in info["checks"] and calls == [A, B]
+    if issue == "ok":
+        assert calls == [A, B]
+    if issue == "skip":
+        assert calls == [A, C]
+    if issue == "primary":
+        assert calls == [A, A]
+    if issue in ("policy", "paused", "multiple", "empty"):
+        assert not calls
+    assert (
+        not s.changes
+        and not s.saved
+        and co.data == old
+        and co.notices.state == old_alert
+    )
+    assert co.guard.path.exists() == (issue == "paused")
+    assert (await s.flow.async_step_reserve_result({}))["data"] == s.entry.options
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("values", [{"discover": True}, {"max_active": 2}])
+async def test_reserve_not_for_public_or_multiple(setup, values):
+    s = setup
+    object.__setattr__(s.entry, "options", MappingProxyType(values))
+    s.entry.runtime_data.settings.update(values)
+    assert "reserve" not in (await s.flow.async_step_init())["menu_options"]
+    assert (await s.flow.async_step_reserve())["type"] == "abort"
+
+
+@pytest.mark.asyncio
+async def test_reserve_lock_cancel_and_budget(setup, monkeypatch):
+    s = setup
+    s.bad.clear()
+    co = s.entry.runtime_data
+    async with co.guard.lock:
+        assert (await s.flow.async_step_reserve())["description_placeholders"][
+            "status"
+        ] == "busy"
+    started = asyncio.Event()
+
+    async def wait(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(monitor, "probe", wait)
+    task = asyncio.create_task(s.flow.async_step_reserve())
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not co.guard.lock.locked()
+    monkeypatch.setattr(integration, "RESERVE_TIMEOUT", 0.02)
+    assert (await s.flow.async_step_reserve())["description_placeholders"][
+        "status"
+    ] == "timeout"
+    assert not co.guard.lock.locked() and not s.changes and not s.saved
+
+
+@pytest.mark.asyncio
+async def test_reserve_with_auto_does_not_probe_in_background(setup, monkeypatch):
+    s = setup
+    s.bad.clear()
+    object.__setattr__(s.entry, "options", MappingProxyType({"apply": True}))
+    co = s.entry.runtime_data
+    co.settings["apply"] = True
+    calls = AsyncMock(return_value=monitor.Probe())
+    monkeypatch.setattr(monitor, "probe", calls)
+    await co.poll()
+    assert calls.await_count == 1
+    await s.flow.async_step_reserve()
+    assert calls.await_count == 3 and not s.changes and not s.saved
+
+
+@pytest.mark.asyncio
+async def test_reserve_via_ha_manager(setup, monkeypatch):
+    s = setup
+    s.bad.clear()
+    manager = s.hass.config_entries.options
+    monkeypatch.setattr(
+        type(manager),
+        "async_create_flow",
+        AsyncMock(return_value=config_flow.DNSOptions()),
+    )
+    menu = await manager.async_init(s.entry.entry_id)
+    flow_id = menu["flow_id"]
+    info = await manager.async_configure(flow_id, {"next_step_id": "reserve"})
+    assert info["description_placeholders"]["status"] == "ready"
+    assert (await manager.async_configure(flow_id, {}))["type"] == "create_entry"
+    assert not s.entry.options and not s.changes and not s.saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "issue,expected",
+    [
+        ("dns", "dns_mismatch"),
+        ("private", "protected"),
+        ("router", "router_error"),
+        ("journal", "journal_error"),
+    ],
+)
+async def test_reserve_refuses_unsafe_checks(setup, monkeypatch, issue, expected):
+    from homeassistant.exceptions import HomeAssistantError
+
+    s = setup
+    s.bad.clear()
+    co = s.entry.runtime_data
+    probe = AsyncMock(return_value=monitor.Probe())
+    monkeypatch.setattr(monitor, "probe", probe)
+    if issue == "dns":
+        monkeypatch.setattr(monitor, "router_dns", AsyncMock(return_value={C}))
+    elif issue == "private":
+        s.records = ("10.0.0.13",)
+    elif issue == "router":
+        monkeypatch.setattr(
+            Router, "current", AsyncMock(side_effect=monitor.RouterError)
+        )
+    else:
+        monkeypatch.setattr(co.guard, "load", AsyncMock(side_effect=HomeAssistantError))
+    result = await co.reserve()
+    assert result["status"] == expected
+    assert probe.await_count == (1 if issue == "dns" else 0)
+    assert not s.saved and not s.changes
+
+
+@pytest.mark.asyncio
+async def test_reserve_holds_shared_router_lock(setup, monkeypatch):
+    s = setup
+    s.bad.clear()
+    co = s.entry.runtime_data
+    other = config_entries.ConfigEntry(
+        data=dict(s.entry.data, hostname="sibling.example.org"),
+        discovery_keys=MappingProxyType({}),
+        domain=integration.DOMAIN,
+        version=1,
+        minor_version=1,
+        state=config_entries.ConfigEntryState.SETUP_IN_PROGRESS,
+        options={},
+        source="user",
+        subentries_data=None,
+        title="sibling.example.org",
+        unique_id="sibling",
+    )
+    sibling = integration.DNSCoordinator(s.hass, other)
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def probe(web, c, ip):
+        if ip == B:
+            reached.set()
+            await release.wait()
+        return monitor.Probe()
+
+    monkeypatch.setattr(monitor, "probe", probe)
+    task = asyncio.create_task(co.reserve())
+    await asyncio.wait_for(reached.wait(), 1)
+    assert (await sibling.reserve())["status"] == "busy"
+    poll = asyncio.create_task(sibling.poll())
+    await asyncio.sleep(0)
+    assert not poll.done()
+    release.set()
+    assert (await task)["status"] == "ready"
+    assert (await asyncio.wait_for(poll, 1))["status"] == "healthy"
+    await sibling.async_shutdown()
+    assert not s.changes and not s.saved
+
+
+@pytest.mark.asyncio
+async def test_reserve_never_authorizes_stale_replacement(setup):
+    s = setup
+    s.bad.clear()
+    assert (await s.entry.runtime_data.reserve())["status"] == "ready"
+    s.bad.update([A, B])
+    result = await s.flow.async_step_apply_once()
+    assert result["description_placeholders"]["target"] == C
+    assert not s.saved and not s.changes
+
+
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_reserve_dialog_paragraphs(lang):
+    import json
+    from pathlib import Path
+
+    path = Path(config_flow.__file__).parent / "translations" / f"{lang}.json"
+    template = json.loads(path.read_text())["options"]["step"]["reserve_result"][
+        "description"
+    ]
+    assert "\n\n{checks}\n\n{action}" in template

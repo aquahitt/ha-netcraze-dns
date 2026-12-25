@@ -171,3 +171,119 @@ async def test_unreadable_notification_state_preserves_update(tmp_path):
         await notifier.process(data, {})
         assert data["status"] == "updated" and data["notice"] == "updated"
     await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "series,threshold,expected",
+    [
+        (
+            "failure failure offer offer offer failure failure healthy healthy",
+            2,
+            ["problem", "proposal", "problem", "recovered"],
+        ),
+        (
+            "offer offer failure failure offer offer saved healthy",
+            2,
+            ["proposal", "problem", "proposal", "recovered"],
+        ),
+        (
+            "failure failure offer failure offer failure offer offer healthy",
+            2,
+            ["problem", "proposal", "recovered"],
+        ),
+        (
+            "offer offer dns_error dns_error offer offer healthy",
+            2,
+            ["proposal", "problem", "proposal", "recovered"],
+        ),
+        (
+            "failure offer auto offer saved healthy",
+            1,
+            ["problem", "proposal", "problem", "proposal", "recovered"],
+        ),
+        (
+            "offer offer failure critical critical pause offer healthy",
+            2,
+            ["proposal", "critical", "recovered"],
+        ),
+        (
+            "failure failure offer pause offer offer healthy",
+            2,
+            ["problem", "proposal", "recovered"],
+        ),
+        ("offer offer offer auto offer auto healthy", 2, ["proposal", "recovered"]),
+        ("failure failure offer offer", 1, ["problem", "proposal"]),
+    ],
+)
+async def test_action_changes_survive_restart(tmp_path, series, threshold, expected):
+    from custom_components.netcraze_dns.notifications import Notifications
+
+    hass = HomeAssistant(str(tmp_path))
+    hass.config.language = "ru"
+    codes = dict(
+        failure="no_candidate",
+        offer="proposed",
+        healthy="healthy",
+        saved="updated",
+        dns_error="proposed",
+        auto="proposed",
+        pause="proposed",
+        critical="rollback_failed",
+    )
+    events = []
+    with patch("homeassistant.components.persistent_notification.async_create") as send:
+        for i, key in enumerate(series.split()):
+            # Reload from disk even in the middle of a transition.
+            notifier = Notifications(hass, "one")
+            item = dict(
+                status=codes[key],
+                writes_paused=key in ("critical", "pause"),
+                automatic=key == "auto",
+                dns_status="error" if key == "dns_error" else "answer",
+                candidate_ips=[f"10.0.0.{i}"],
+                explanation="result",
+                next_action="hint",
+            )
+            await notifier.process(
+                item,
+                dict(notify_after=threshold, hostname="media.example.org", notify=True),
+            )
+            assert "10.0." not in str(notifier.state)
+            if item.get("notice"):
+                if item["notice"] == "proposal":
+                    assert "один раз" in item["notice_message"]
+                if item["notice"] == "problem" and events and events[-1] == "proposal":
+                    assert "недоступ" in item["notice_message"]
+                events.append(item["notice"])
+        assert events == expected
+        assert {c.kwargs["notification_id"] for c in send.call_args_list} == {
+            "netcraze_dns_alert_one"
+        }
+    await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_transition_reset_and_threshold_change(tmp_path):
+    from custom_components.netcraze_dns.notifications import Notifications
+
+    hass = HomeAssistant(str(tmp_path))
+    n = Notifications(hass, "old")
+    await n.store.async_save({"active": "problem"})
+
+    def proposed():
+        return dict(
+            status="proposed", automatic=False, explanation="why", next_action="how"
+        )
+
+    first = proposed()
+    await n.process(first, {"notify_after": 3})
+    assert "notice" not in first
+    await n.process(dict(proposed(), writes_paused=True), {"notify_after": 3})
+    second = proposed()
+    await n.process(second, {"notify_after": 2})
+    assert "notice" not in second
+    third = proposed()
+    await n.process(third, {"notify_after": 2})
+    assert third["notice"] == "proposal"
+    await hass.async_stop(force=True)

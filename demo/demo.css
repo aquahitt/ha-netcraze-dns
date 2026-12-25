@@ -377,3 +377,28 @@ select {
   background: #ffeae3;
   color: #983614;
 }
+#timeline {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+#timeline li {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid #dfebed;
+  font-size: 14px;
+}
+#timeline strong {
+  min-width: 52px;
+  font-variant-numeric: tabular-nums;
+  color: #00695e;
+}
+#timeline li:last-child {
+  border: 0;
+}
+#test-reserve {
+  width: 100%;
+  margin-bottom: 14px;
+}
