@@ -5,16 +5,59 @@ from time import monotonic
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
-from . import DOMAIN
-from .monitor import NETWORK_ERRORS, validate
+from . import DOMAIN, router_guard
+from .monitor import NETWORK_ERRORS, ExclusionError, run, validate
 from .router import LoginError, Router, RouterError, name, router_session
-from .summary import details, dns_text
+from .summary import describe, details, dns_text, explanation
+
+
+class SourceError(ValueError):
+    """The selected mode and the list of addresses disagree."""
+
+
+def _choice(choices, key):
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=choices,
+            translation_key=key,
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _credentials(username=vol.UNDEFINED):
+    return {
+        vol.Required("username", default=username): str,
+        vol.Required("password"): selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        ),
+    }
+
+
+def _source(values):
+    if "ip_source" in values:
+        return values["ip_source"]
+    if not values.get("discover"):
+        return "manual"
+    return "mixed" if values.get("candidates", "").strip() else "public"
+
+
+def _set_source(values):
+    # Preserve the existing storage format for 0.3 and older entries.
+    source = values.pop("ip_source")
+    if bool(values.get("candidates", "").strip()) != (source != "public"):
+        raise SourceError
+    values["discover"] = source != "manual"
 
 
 def fields(values):
     return {
+        vol.Required("ip_source", default=_source(values)): _choice(
+            ["manual", "public", "mixed"], "ip_source"
+        ),
         vol.Required("scheme", default=values.get("scheme", "https")): vol.In(
             ["https", "http"]
         ),
@@ -33,7 +76,6 @@ def fields(values):
         vol.Required("interval", default=values.get("interval", 30)): vol.All(
             vol.Coerce(int), vol.Range(min=5, max=1440)
         ),
-        vol.Required("discover", default=values.get("discover", True)): bool,
         vol.Required("follow", default=values.get("follow", False)): bool,
         vol.Required("apply", default=values.get("apply", False)): bool,
         vol.Required("notify", default=values.get("notify", False)): bool,
@@ -81,59 +123,197 @@ class NetcrazeFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
         )
 
-    async def async_step_domain(self, user_input=None):
-        source = getattr(self, "source_entry", None)
-        errors = {}
-        if user_input is not None:
-            data = dict(user_input)
-            if source:
-                data.update(
-                    {
-                        k: source.data[k]
-                        for k in ("router", "tls", "username", "password")
-                    }
-                )
-            try:
-                data["hostname"] = name(data["hostname"])
-                validate(data)
-                await self.async_set_unique_id(f"{data['router']}_{data['hostname']}")
-                self._abort_if_unique_id_configured()
-                async with router_session() as session:
-                    router = Router(session, data)
-                    await router.login(data["username"], data["password"])
-                    await router.current()
-            except LoginError:
-                errors["base"] = "invalid_auth"
-            except ValueError:
-                errors["base"] = "invalid_input"
-            except (RouterError, *NETWORK_ERRORS):
-                errors["base"] = "cannot_connect"
-            else:
-                return self.async_create_entry(title=data["hostname"], data=data)
+    _draft = None
+    _can_apply = False
+    _preview_info = None
+
+    def _domain_form(self, values, errors=None):
         connection = (
             {}
-            if source
+            if getattr(self, "source_entry", None)
             else {
                 vol.Required("router"): str,
-                vol.Required("tls", default=True): bool,
-                vol.Required("username"): str,
-                vol.Required("password"): selector.TextSelector(
-                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
-                ),
+                vol.Required("tls", default=values.get("tls", True)): bool,
+                **_credentials(),
             }
         )
-        schema = vol.Schema(
-            {
-                **connection,
-                vol.Required("hostname"): str,
-                **fields(user_input or {}),
-            }
-        )
+        options = fields(values)
+        options.pop("apply")
+        schema = vol.Schema({**connection, vol.Required("hostname"): str, **options})
         return self.async_show_form(
             step_id="domain",
             data_schema=self.add_suggested_values_to_schema(
-                schema, {k: v for k, v in (user_input or {}).items() if k != "password"}
+                schema, {k: v for k, v in values.items() if k != "password"}
             ),
+            errors=errors or {},
+        )
+
+    def _edit(self, error=None):
+        self._draft = None
+        self._preview_info = None
+        self._can_apply = False
+        return self._domain_form(self._inputs, {"base": error} if error else {})
+
+    async def async_step_domain(self, user_input=None):
+        if user_input is None:
+            return self._domain_form({})
+        self._inputs = {k: v for k, v in user_input.items() if k != "password"}
+        data = dict(user_input)
+        source = getattr(self, "source_entry", None)
+        if source:
+            data.update(
+                {k: source.data[k] for k in ("router", "tls", "username", "password")}
+            )
+        data["apply"] = False
+        try:
+            data["hostname"] = name(data["hostname"])
+            _set_source(data)
+            validate(data)
+        except SourceError:
+            return self._edit("invalid_source")
+        except ValueError:
+            return self._edit("invalid_input")
+        await self.async_set_unique_id(f"{data['router']}_{data['hostname']}")
+        self._abort_if_unique_id_configured()
+        self._draft = data
+        self._preview_info = None
+        self._can_apply = False
+        if data["discover"]:
+            return await self.async_step_public()
+        return await self._check()
+
+    async def async_step_public(self, user_input=None):
+        if self._draft is None:
+            return self.async_abort(reason="stale")
+        if user_input is None:
+            return self.async_show_form(
+                step_id="public",
+                data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+                description_placeholders={"host": self._draft["hostname"]},
+            )
+        if user_input.get("confirm") is not True:
+            return self._edit()
+        return await self._check()
+
+    async def _check(self):
+        data = self._draft
+        guard = router_guard(self.hass, data["router"])
+        async with guard.lock:
+            try:
+                await guard.load()
+            except (HomeAssistantError, OSError):
+                return self._edit("journal_error")
+            try:
+                result = await run(data, guard, preview=True)
+            except LoginError:
+                return self._edit("invalid_auth")
+            except ExclusionError:
+                result = dict(
+                    status="check_failed",
+                    reason="exclusion_error",
+                    dns_status="not_checked",
+                )
+            except (RouterError, *NETWORK_ERRORS):
+                return self._edit("cannot_connect")
+            result["writes_paused"] = guard.pending is not None
+        ru = self.hass.config.language.startswith("ru")
+        self._can_apply = (
+            result["status"] in ("healthy", "proposed")
+            and not result["writes_paused"]
+            and result["dns_status"] in ("answer", "empty")
+            and not result.get("discovery_incomplete")
+        )
+        addresses = _comparison(result)
+        self._preview_info = dict(
+            host=data["hostname"],
+            status=result["status"],
+            note=(
+                ""
+                if self._can_apply
+                else (
+                    "Пока доступно только наблюдение. Исправьте настройки или повторите проверку позже."
+                    if ru
+                    else "Only monitoring is available. Edit the settings or check again later."
+                )
+            ),
+            current=addresses["current"],
+            target=addresses["target"],
+            dns=dns_text(result, ru),
+            checks=details(result, ru),
+            explanation=explanation(result, ru),
+            action=describe(result, ru),
+        )
+        return await self.async_step_preview()
+
+    async def async_step_preview(self, user_input=None):
+        if self._draft is None or self._preview_info is None:
+            return self.async_abort(reason="stale")
+        choices = ["monitor", "edit"]
+        if self._can_apply:
+            choices.append("automatic")
+        if user_input is not None:
+            decision = user_input.get("decision")
+            if decision == "edit":
+                return self._edit()
+            if decision not in choices:
+                return self.async_abort(reason="stale")
+            self._abort_if_unique_id_configured()
+            data, self._draft = self._draft, None
+            data["apply"] = decision == "automatic"
+            return self.async_create_entry(title=data["hostname"], data=data)
+        return self.async_show_form(
+            step_id="preview",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("decision", default="monitor"): _choice(
+                        choices, "decision"
+                    )
+                }
+            ),
+            description_placeholders=self._preview_info,
+        )
+
+    async def async_step_reauth(self, entry_data):
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        entry = self._get_reauth_entry()
+        data = entry.data
+        errors = {}
+        if user_input is not None:
+            credentials = {key: user_input[key] for key in ("username", "password")}
+            guard = router_guard(self.hass, data["router"])
+            try:
+                async with guard.lock, router_session() as session:
+                    router = Router(session, data)
+                    await router.login(credentials["username"], credentials["password"])
+                    await router.current()
+            except LoginError:
+                errors["base"] = "invalid_auth"
+            except (RouterError, *NETWORK_ERRORS):
+                errors["base"] = "cannot_connect"
+            else:
+                if (
+                    self.hass.config_entries.async_get_entry(entry.entry_id)
+                    is not entry
+                    or entry.data is not data
+                ):
+                    return self.async_abort(reason="stale")
+                # Loaded entries already reload on data changes via _reload.
+                if entry.state is config_entries.ConfigEntryState.LOADED and any(
+                    data[k] != v for k, v in credentials.items()
+                ):
+                    return self.async_update_and_abort(entry, data_updates=credentials)
+                return self.async_update_reload_and_abort(
+                    entry, data_updates=credentials
+                )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(_credentials(data["username"])),
+            description_placeholders={
+                "host": data["hostname"],
+                "router": data["router"],
+            },
             errors=errors,
         )
 
@@ -296,13 +476,18 @@ class DNSOptions(config_entries.OptionsFlow):
         errors = {}
         if user_input is not None:
             try:
-                validate({**current, **user_input})
+                options = dict(user_input)
+                _set_source(options)
+                validate({**current, **options})
+            except SourceError:
+                errors["base"] = "invalid_source"
             except ValueError:
                 errors["base"] = "invalid_input"
             else:
-                return self.async_create_entry(title="", data=user_input)
+                return self.async_create_entry(title="", data=options)
         return self.async_show_form(
             step_id="settings",
             data_schema=vol.Schema(fields(user_input or current)),
+            description_placeholders={"host": current["hostname"]},
             errors=errors,
         )

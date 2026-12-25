@@ -4,7 +4,7 @@
     "step": {
       "domain": {
         "title": "Add hostname",
-        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration. The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
+        "description": "HA first checks the router, DNS and website without writing. You can review the name before public lookup and choose the write mode on the last step.",
         "data": {
           "router": "Router LAN IPv4",
           "tls": "HTTPS for router (trusted certificate)",
@@ -19,17 +19,18 @@
           "candidates": "Preferred IPv4 addresses, comma-separated",
           "avoid": "Exclusions (domains, IPv4, CIDRs), comma-separated",
           "interval": "Check interval in minutes",
-          "discover": "Discover addresses via Google and Cloudflare DNS",
           "follow": "Replace healthy IP if no longer a candidate",
-          "apply": "Automatically update and save router DNS",
           "max_active": "Maximum simultaneous IPv4 records (1–32)",
           "strict_dns": "Require all pinned addresses in one DNS response",
           "notify": "Notifications in Home Assistant",
-          "notify_after": "Consecutive checks before alerting (1–10)"
+          "notify_after": "Consecutive checks before alerting (1–10)",
+          "ip_source": "IPv4 source"
         },
         "data_description": {
           "notify": "Report problems, proposals, updates and recovery. A separate blueprint supports mobile alerts.",
-          "notify_after": "Also applies to mobile alerts. At 30-minute intervals, a threshold of 2 waits one more check (30 minutes). Unconfirmed rollbacks alert immediately."
+          "notify_after": "Also applies to mobile alerts. At 30-minute intervals, a threshold of 2 waits one more check (30 minutes). Unconfirmed rollbacks alert immediately.",
+          "ip_source": "Use manual only for private names. Both public modes can send the hostname to Google and Cloudflare.",
+          "candidates": "Leave blank for public DNS only. Both other modes require at least one IPv4."
         }
       },
       "connection": {
@@ -38,15 +39,41 @@
         "data": {
           "connection": "Router connection"
         }
+      },
+      "public": {
+        "title": "Allow public lookup?",
+        "description": "HA may send **{host}** to Google and Cloudflare now and on future checks. Leave unchecked to return to settings.",
+        "data": {
+          "confirm": "Allow lookup for this name"
+        }
+      },
+      "preview": {
+        "title": "Read-only check · {host}",
+        "description": "**{status}** · {explanation}. {action}\n\nRouter records — {current}  \nDNS answer — {dns}  \nProposal — {target}\n\n{checks}\n\n{note}\n\nMonitoring leaves DNS unchanged. With automatic writes HA checks again and may immediately replace the full set up to the limit. The router saves **all running settings**.",
+        "data": {
+          "decision": "Next step"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate · {host}",
+        "description": "Enter credentials for **{router}**. HA updates only this entry after checking access. Enabled automatic writes resume after login unless paused.",
+        "data": {
+          "username": "Router username",
+          "password": "Router password"
+        }
       }
     },
     "error": {
-      "invalid_input": "Check addresses, hostname, paths and exclusions. Manual mode needs an IPv4 list.",
+      "invalid_input": "Check addresses, paths and exclusions. Use manual mode for .local, .lan, .internal and .home.arpa.",
       "invalid_auth": "Router authentication failed.",
-      "cannot_connect": "Check router address, HTTPS and access to show dns-proxy."
+      "cannot_connect": "Check router address, HTTPS and access to show dns-proxy.",
+      "invalid_source": "Clear the IPv4 list for public DNS only. Enter an IPv4 for manual or mixed mode.",
+      "journal_error": "Check HA storage access to the write journal."
     },
     "abort": {
-      "already_configured": "This hostname is already configured on this router."
+      "already_configured": "This hostname is already configured on this router.",
+      "stale": "Settings changed. Reopen the form.",
+      "reauth_successful": "Router access restored for this entry."
     }
   },
   "options": {
@@ -62,7 +89,7 @@
       },
       "settings": {
         "title": "Checks and updates",
-        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration. The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
+        "description": "Public lookup sends **{host}** to Google and Cloudflare. Automatic writes may start immediately and save the entire router configuration. Lowering the limit removes excess records.",
         "data": {
           "scheme": "Website protocol",
           "port": "Website port (0 for default)",
@@ -72,17 +99,19 @@
           "candidates": "Preferred IPv4 addresses, comma-separated",
           "avoid": "Exclusions (domains, IPv4, CIDRs), comma-separated",
           "interval": "Check interval in minutes",
-          "discover": "Discover addresses via Google and Cloudflare DNS",
           "follow": "Replace healthy IP if no longer a candidate",
           "apply": "Automatically update and save router DNS",
           "max_active": "Maximum simultaneous IPv4 records (1–32)",
           "strict_dns": "Require all pinned addresses in one DNS response",
           "notify": "Notifications in Home Assistant",
-          "notify_after": "Consecutive checks before alerting (1–10)"
+          "notify_after": "Consecutive checks before alerting (1–10)",
+          "ip_source": "IPv4 source"
         },
         "data_description": {
           "notify": "Report problems, proposals, updates and recovery. A separate blueprint supports mobile alerts.",
-          "notify_after": "Also applies to mobile alerts. At 30-minute intervals, a threshold of 2 waits one more check (30 minutes). Unconfirmed rollbacks alert immediately."
+          "notify_after": "Also applies to mobile alerts. At 30-minute intervals, a threshold of 2 waits one more check (30 minutes). Unconfirmed rollbacks alert immediately.",
+          "ip_source": "Use manual only for private names. Both public modes can send the hostname to Google and Cloudflare.",
+          "candidates": "Leave blank for public DNS only. Both other modes require at least one IPv4."
         }
       },
       "confirm": {
@@ -98,8 +127,9 @@
       }
     },
     "error": {
-      "invalid_input": "Check addresses, hostname, paths and exclusions. Manual mode needs an IPv4 list.",
-      "confirm_required": "Confirm the proposed addresses or close without writing."
+      "invalid_input": "Check addresses, paths and exclusions. Use manual mode for .local, .lan, .internal and .home.arpa.",
+      "confirm_required": "Confirm the proposed addresses or close without writing.",
+      "invalid_source": "Clear the IPv4 list for public DNS only. Enter an IPv4 for manual or mixed mode."
     },
     "abort": {
       "stale": "This offer is no longer valid. Check automatic writes and reopen settings."
@@ -124,6 +154,22 @@
           "stale": "This request is no longer current. Check the latest issue in Repairs.",
           "journal_error": "Cannot access the write journal. Check storage and the Home Assistant logs."
         }
+      }
+    }
+  },
+  "selector": {
+    "ip_source": {
+      "options": {
+        "manual": "Manual only",
+        "public": "Public DNS only",
+        "mixed": "Manual and public DNS"
+      }
+    },
+    "decision": {
+      "options": {
+        "monitor": "Add in monitoring mode",
+        "edit": "Edit settings",
+        "automatic": "Add and enable automatic writes"
       }
     }
   }

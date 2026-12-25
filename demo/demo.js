@@ -13,30 +13,55 @@ const ipv4 = (s) =>
     .every((n) => /^(0|[1-9][0-9]{0,2})$/.test(n) && Number(n) <= 255);
 
 function render() {
-  const [host, a, b] = ["domain", "current", "backup"].map((id) =>
+  const [rawHost, current, backup] = ["domain", "current", "backup"].map((id) =>
     el(id).value.trim(),
   );
+  const host = rawHost.toLowerCase().replace(/\.$/, "");
+  const source = el("source").value;
+  const publicOnly = source === "public";
+  const a = publicOnly ? "192.0.2.11" : current;
+  const b = publicOnly ? "192.0.2.12" : backup;
+  el("addresses").hidden = publicOnly;
   const minutes = el("interval").valueAsNumber;
   const alerts = el("alerts").checked;
   el("threshold-row").hidden = !alerts;
   const threshold = el("threshold").valueAsNumber;
   const validName =
     host.includes(".") &&
-    !ipv4(host) &&
+    !/\.\d+$/.test(host) &&
     /[a-z]/i.test(host) &&
     host
       .split(".")
       .every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part));
-  const error = !validName
-    ? "Для примера используйте домен вида media.example.org без пути."
-    : !ipv4(a) || !ipv4(b) || a === b
-      ? "Укажите два разных IPv4, например 10.0.0.11 и 10.0.0.12."
-      : !Number.isInteger(minutes) || minutes < 5 || minutes > 1440
-        ? "Введите целое число от 5 до 1440."
-        : alerts &&
-            (!Number.isInteger(threshold) || threshold < 1 || threshold > 10)
-          ? "Введите порог от 1 до 10 проверок."
-          : "";
+  const privateName = /\.(local|lan|internal|home\.arpa)$/.test(host);
+  show(
+    "privacy",
+    source === "manual"
+      ? "HA использует ваш список без публичного поиска."
+      : publicOnly || source === "mixed"
+        ? "В HA Google и Cloudflare могут получить имя " +
+          (validName && !privateName ? host : "сайта") +
+          ". " +
+          (publicOnly
+            ? "В демо использованы вымышленные IP."
+            : "Сначала проверяются ручные IP.")
+        : "",
+  );
+  const error =
+    privateName && source !== "manual"
+      ? "Для внутреннего имени выберите «Только вручную»."
+      : !validName
+        ? "Для примера используйте домен вида media.example.org без пути."
+        : !ipv4(a) || !ipv4(b) || a === b
+          ? "Укажите два разных IPv4, например 10.0.0.11 и 10.0.0.12."
+          : !Number.isInteger(minutes) || minutes < 5 || minutes > 1440
+            ? "Введите целое число от 5 до 1440."
+            : alerts &&
+                (!Number.isInteger(threshold) ||
+                  threshold < 1 ||
+                  threshold > 10)
+              ? "Введите порог от 1 до 10 проверок."
+              : "";
   show("error", error);
   el("invalid").hidden = !error;
   el("result").hidden = Boolean(error);
@@ -44,7 +69,10 @@ function render() {
     btn.setAttribute("aria-pressed", btn.dataset.case === scenario),
   );
   if (error) return;
-  const done = phase === "done";
+  const automatic = phase === "auto";
+  const done = phase === "done" || (automatic && scenario === "fail");
+  const auth = scenario === "auth";
+  const checking = phase === "inspect";
   const paused = scenario === "paused";
   const offer = scenario === "fail" && !done;
   const [status, reason, alert] = done
@@ -56,7 +84,7 @@ function render() {
     : {
         ok: [
           "healthy",
-          "Первый IP отвечает. При лимите 1 проверка второго адреса не требуется.",
+          "С HA сайт доступен. Если на устройстве он не открывается, проверьте кэш, частный DNS и IPv6.",
           "При первой успешной проверке сообщения нет.",
         ],
         fail: [
@@ -69,6 +97,11 @@ function render() {
           "Рабочей замены нет. Проверьте доступ к сайту с узла HA и путь страницы. DNS остаётся прежним.",
           "Нужна проверка.",
         ],
+        auth: [
+          "invalid_auth",
+          "Роутер отклонил вход. В HA откройте запрос повторной авторизации. После проверки входа и чтения обновится только этот домен. Если автозапись была включена, она возобновится с учётом блокировок.",
+          "Нужна повторная авторизация.",
+        ],
         paused: [
           "rollback_failed",
           "Предыдущая попытка записи завершилась сбоем. Откат не подтверждён. Запись для всех доменов роутера остановлена. Сверьте записи и откройте раздел исправлений HA.",
@@ -77,13 +110,13 @@ function render() {
       }[scenario];
   show("host", host);
   show("status", status);
-  show("dns", paused ? "Неизвестен" : done ? b : a);
+  show("dns", paused || auth ? "Неизвестен" : done ? b : a);
   show("next", offer ? b : "Нет");
   show("first", a);
   show("second", b);
   show(
     "probe1",
-    paused || done
+    paused || auth || done
       ? "Нет проверки"
       : scenario === "ok"
         ? "HTTP 200"
@@ -91,7 +124,7 @@ function render() {
   );
   show(
     "probe2",
-    paused || scenario === "ok"
+    paused || auth || scenario === "ok"
       ? "Нет проверки"
       : scenario === "down"
         ? "Тайм-аут"
@@ -110,7 +143,24 @@ function render() {
             delay +
             " мин после первой ошибки · ";
   show("notice", alerts ? timing + alert : "Уведомления в HA выключены.");
-  el("again").hidden = !done;
+  const blocked = auth || paused;
+  const canAuto = scenario === "fail" || scenario === "ok";
+  el("decisions").hidden = !checking || blocked;
+  el("automatic").hidden = el("warning").hidden = !canAuto;
+  el("again").hidden = checking || phase === "review";
+  el("recover").hidden = !auth;
+  show(
+    "mode",
+    blocked
+      ? "Пример для уже добавленного домена."
+      : checking
+        ? "Просмотр без записи. Уведомления при просмотре не отправляются."
+        : automatic
+          ? "Автозапись включена в демо."
+          : "Наблюдение · автозапись выключена.",
+  );
+  if (alerts && checking && !blocked)
+    show("notice", "После добавления · " + el("notice").textContent);
   el("result").dataset.status = status;
   for (const id of ["probe1", "probe2"]) {
     const probe = el(id);
@@ -121,7 +171,7 @@ function render() {
           ? "timeout"
           : "idle";
   }
-  el("apply").hidden = !offer || phase !== "inspect";
+  el("apply").hidden = !offer || phase !== "observe";
   el("review").hidden = !offer || phase !== "review";
   show(
     "diff",
@@ -144,8 +194,25 @@ el("apply").onclick = () => {
   change("review");
   el("confirm").focus();
 };
-el("cancel").onclick = el("again").onclick = () => {
+el("recover").onclick = () => {
+  scenario = "ok";
+  change("observe");
+  el("host").focus();
+};
+el("monitor").onclick = () => {
+  change("observe");
+  el(el("apply").hidden ? "host" : "apply").focus();
+};
+el("automatic").onclick = () => {
+  change("auto");
+  el("host").focus();
+};
+el("again").onclick = () => {
   change();
+  el("host").focus();
+};
+el("cancel").onclick = () => {
+  change("observe");
   el("apply").focus();
 };
 el("confirm").onclick = () => {
@@ -157,6 +224,7 @@ el("reset").onclick = () => {
     if (input.type === "checkbox") input.checked = false;
     else input.value = input.defaultValue;
   });
+  el("source").value = "manual";
   scenario = "fail";
   change();
 };

@@ -24,7 +24,12 @@ async def test_flow_defaults():
             "hostname": "example.org",
         }
     )
-    assert data["apply"] is False and data["interval"] == 30 and data["tls"]
+    assert (
+        data["ip_source"] == "manual"
+        and "apply" not in data
+        and data["interval"] == 30
+        and data["tls"]
+    )
 
 
 @pytest.mark.asyncio
@@ -96,8 +101,14 @@ async def test_add_another_domain(tmp_path, monkeypatch):
     data = form["data_schema"](
         dict(hostname="VIDEO.example.org.", max_active=2, candidates="8.8.8.8,9.9.9.9")
     )
-    assert not data["apply"] and "password" not in data
-    result = await flow.async_step_domain(data)
+    assert "apply" not in data and "password" not in data
+    from custom_components.netcraze_dns import monitor
+
+    monkeypatch.setattr(monitor, "probe", AsyncMock(return_value=monitor.Probe()))
+    monkeypatch.setattr(monitor, "router_dns", AsyncMock(return_value=set()))
+    preview = await flow.async_step_domain(data)
+    assert preview["step_id"] == "preview"
+    result = await flow.async_step_preview({"decision": "monitor"})
     assert result["data"]["password"] == "fixture-secret"
     assert result["title"] == "video.example.org"
     assert result["data"]["candidates"] == data["candidates"]

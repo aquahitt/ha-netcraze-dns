@@ -345,3 +345,35 @@ details {
     line-height: 1;
   }
 }
+select {
+  width: 100%;
+  display: block;
+  margin-top: 5px;
+  background: white;
+  border: 1px solid #aec3cb;
+  border-radius: 7px;
+  font: 16px system-ui;
+  color: inherit;
+  padding: 10px 6px;
+}
+#mode {
+  font-weight: 600;
+  color: #00695e;
+}
+#privacy {
+  background: #f1f6fa;
+  padding: 10px;
+  border-radius: 8px;
+}
+#monitor,
+#automatic {
+  width: 100%;
+}
+#warning {
+  font-size: 13px;
+  margin-bottom: 0;
+}
+[data-status="invalid_auth"] code {
+  background: #ffeae3;
+  color: #983614;
+}

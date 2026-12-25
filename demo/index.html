@@ -30,8 +30,8 @@
         >
       </nav>
     </header>
-    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.3.0</div>
-    <h1>Что делать, если IP не отвечает?</h1>
+    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.4.0</div>
+    <h1>Как Home Assistant подберёт замену IP?</h1>
     <p>
       Подставьте свои адреса или оставьте пример. Выберите сценарий и
       посмотрите, что предложит Home Assistant.
@@ -47,7 +47,7 @@
           <h2><small>01</small> Ваш домен</h2>
           <button id="reset">Сбросить</button>
         </div>
-        <p>Режим наблюдения · HTTPS · один закреплённый IP</p>
+        <p>Предварительная проверка · HTTPS · лимит 1 IP</p>
         <fieldset id="fields">
           <label
             >Домен без схемы и пути<input
@@ -57,7 +57,16 @@
               autocomplete="off"
               spellcheck="false"
           /></label>
-          <div class="pair">
+          <label
+            >Источник IPv4
+            <select id="source" autocomplete="off">
+              <option value="manual">Только вручную</option>
+              <option value="public">Только публичный DNS</option>
+              <option value="mixed">Вручную и через публичный DNS</option>
+            </select></label
+          >
+          <p id="privacy"></p>
+          <div class="pair" id="addresses">
             <label
               >Текущий IPv4<input
                 id="current"
@@ -100,10 +109,10 @@
         <details>
           <summary>Как заполнить форму в HA</summary>
           <p>
-            В HA оба IP указывают через запятую в поле «IPv4 по порядку
-            предпочтения». Текущий адрес интеграция читает с роутера. Для
-            локальных имён отключите публичный поиск. В этом примере он
-            выключен.
+            Текущий IP читается с роутера. Для ручного и смешанного режима
+            укажите доверенные IP через запятую. В режиме «Только публичный DNS»
+            оставьте список пустым. Перед публичным поиском HA попросит
+            разрешение. Закреплённые IP проверяются первыми.
           </p>
         </details>
         <a class="jump" href="#simulation">К результату ↓</a>
@@ -114,6 +123,7 @@
           <button data-case="ok">Всё работает</button>
           <button data-case="fail">Отказ IP</button>
           <button data-case="down">Оба недоступны</button>
+          <button data-case="auth">Пароль сменился</button>
           <button data-case="paused">Сбой отката</button>
         </div>
         <div aria-live="polite" aria-atomic="true">
@@ -134,7 +144,21 @@
               <samp id="second"></samp><span id="probe2"></span>
             </div>
             <p id="reason"></p>
+            <p id="mode"></p>
             <div id="notice"></div>
+            <button id="recover" class="primary" hidden>
+              Смоделировать успешный вход
+            </button>
+            <div id="decisions">
+              <button id="monitor" class="primary">
+                Добавить в режиме наблюдения
+              </button>
+              <button id="automatic">Включить автозапись в демо</button>
+              <p id="warning">
+                В HA автозапись запускает повторную проверку и может сразу
+                изменить DNS. Роутер сохраняет всю конфигурацию.
+              </p>
+            </div>
             <button class="primary" id="apply">
               Применить предложение один раз
             </button>
@@ -149,7 +173,6 @@
               <button id="confirm" class="primary">Подтвердить в демо</button>
               <button id="cancel">Отмена</button>
             </div>
-            <p>Автозапись выключена · изменения только в демо</p>
           </div>
         </div>
       </section>
@@ -162,8 +185,8 @@
     </footer>
     <p>
       Независимая интеграция сообщества. Для настоящей проверки нужны
-      совместимый роутер и доступ к нему из HA. Для локального домена отключите
-      публичный поиск в HA, иначе имя будет передано Google и Cloudflare.
+      совместимый роутер и доступ к нему из HA. Для локального домена оставьте
+      ручной режим.
     </p>
   </main>
 </html>

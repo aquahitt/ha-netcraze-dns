@@ -33,8 +33,8 @@ _REASON = {
 }
 _ACTION = {
     "healthy": (
-        "Замена не нужна. Если сбой остался, проверьте DNS и сеть устройства.",
-        "No change needed. If problems persist, check the device DNS and network.",
+        "Замена не нужна. С HA сайт доступен. На устройстве проверьте кэш, частный DNS и IPv6.",
+        "Reachable from HA. Check the device cache, private DNS and IPv6.",
     ),
     "proposed": ("Проверьте предложенные адреса.", "Review the proposed addresses."),
     "updated": (
@@ -49,7 +49,10 @@ _ACTION = {
         "Сверьте ручной список и лимит адресов.",
         "Review manual addresses and the address limit.",
     ),
-    "invalid_auth": ("Проверьте учётные данные роутера.", "Check router credentials."),
+    "invalid_auth": (
+        "Пройдите повторную авторизацию для этого домена в HA.",
+        "Reauthenticate this entry in HA.",
+    ),
     "dns_mismatch": (
         "Сверьте профиль DNS и строгий режим.",
         "Check the DNS profile and strict mode.",
@@ -134,6 +137,12 @@ def describe(data, ru):
             if ru
             else "Check DNS for excluded domains."
         )
+    if data.get("discovery_incomplete") and data["status"] == "proposed":
+        return (
+            "Публичный поиск неполный. Повторите проверку перед заменой."
+            if ru
+            else "Public lookup incomplete. Check again before replacing records."
+        )
     if data.get("discovery_incomplete") and data["status"] == "healthy":
         return (
             "Публичный поиск неполный. Доступные IP сохранены."
@@ -144,6 +153,18 @@ def describe(data, ru):
         reason = data.get("reason")
         if data.get("http_status") in range(300, 400):
             reason = "redirect"
+        elif data.get("http_status") in (401, 403):
+            return (
+                "Выберите ресурс, доступный без входа."
+                if ru
+                else "Choose a resource accessible without login."
+            )
+        elif data.get("http_status") == 404:
+            return (
+                "Проверьте путь к странице или файлу (404)."
+                if ru
+                else "Check the page or asset path (404)."
+            )
         elif data.get("stage") == "asset" and reason != "tls_error":
             reason = "asset"
         if reason in _HINTS:

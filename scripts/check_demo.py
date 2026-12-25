@@ -28,6 +28,24 @@ def check(browser, url, width):
         == "https://github.com/aquahitt/ha-netcraze-dns#первый-запуск"
     )
     assert page.locator("input[type=password]").count() == 0
+    assert page.input_value("#source") == "manual"
+    page.select_option("#source", "public")
+    assert "Google" in page.inner_text("#privacy")
+    page.fill("#domain", "host.local")
+    assert not page.is_visible("#result")
+    page.fill("#domain", "example.org")
+    page.select_option("#source", "mixed")
+    assert "example.org" in page.inner_text("#privacy")
+    page.click("[data-case=auth]")
+    assert page.inner_text("#status") == "invalid_auth" and not page.is_visible(
+        "#apply"
+    )
+    page.check("#alerts")
+    assert "30 мин" in page.inner_text("#notice")
+    page.click("#recover")
+    assert page.inner_text("#status") == "healthy"
+    page.click("#reset")
+    assert page.input_value("#source") == "manual"
     for case, status in [
         ("ok", "healthy"),
         ("paused", "rollback_failed"),
@@ -36,7 +54,8 @@ def check(browser, url, width):
     ]:
         page.click("[data-case=" + case + "]")
         assert page.inner_text("#status") == status, errors
-        assert page.is_visible("#apply") == (case == "fail")
+        assert not page.is_visible("#apply")
+        assert page.is_visible("#automatic") == (case in ("ok", "fail"))
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     page.fill("#domain", "site.example.org")
     page.fill("#backup", "192.168.1.200")
@@ -47,16 +66,22 @@ def check(browser, url, width):
     page.click("[data-case=paused]")
     assert "Сразу" in page.inner_text("#notice")
     page.click("[data-case=fail]")
+    page.click("#monitor")
     page.click("#apply")
     assert page.locator("#confirm").evaluate("e => document.activeElement === e")
     page.fill("#backup", "192.168.1.201")
     assert not page.is_visible("#confirm")
+    page.click("#monitor")
     page.click("#apply")
     page.click("#cancel")
     page.click("#apply")
     page.click("#confirm")
     assert page.inner_text("#dns") == "192.168.1.201"
     assert page.inner_text("#status") == "updated"
+    page.click("#again")
+    page.click("#automatic")
+    assert page.inner_text("#status") == "updated"
+    assert "включена" in page.inner_text("#mode")
     page.click("#again")
     for key, bad, good in [
         ("domain", "https://bad.test", "home.example.org"),

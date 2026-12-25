@@ -308,3 +308,157 @@ async def test_ha_options_manager_confirmation_and_close(setup, monkeypatch):
     closed = await manager.async_configure(flow_id, {})
     assert closed["type"] == "create_entry" and not setup.entry.options
     assert setup.saved == [(B,)] and setup.entry.data["apply"] is False
+
+
+@pytest.mark.asyncio
+async def test_reauth_entry(setup, monkeypatch):
+    from custom_components.netcraze_dns.router import LoginError
+
+    s = setup
+    f = config_flow.NetcrazeFlow()
+    f.hass = s.hass
+    f.context = {"source": "reauth", "entry_id": s.entry.entry_id}
+    before = dict(s.entry.data)
+    reload = AsyncMock()
+    monkeypatch.setattr(config_entries.ConfigEntries, "async_reload", reload)
+    form = await f.async_step_reauth(before)
+    assert form["step_id"] == "reauth_confirm" and "private-secret" not in str(form)
+    credentials = {"username": "replacement", "password": "new-secret"}
+    for exc, reason in [(LoginError, "invalid_auth"), (TimeoutError, "cannot_connect")]:
+        Router.login.side_effect = exc
+        form = await f.async_step_reauth_confirm(credentials)
+        assert form["errors"]["base"] == reason and "new-secret" not in str(form)
+        assert s.entry.data == before
+    Router.login.side_effect = None
+    result = await f.async_step_reauth_confirm(credentials)
+    assert result["reason"] == "reauth_successful"
+    assert s.entry.data == before | credentials and s.entry.unique_id == "fixture"
+    await s.hass.async_block_till_done()
+    reload.assert_awaited_once_with(s.entry.entry_id)
+    assert not s.changes
+
+
+@pytest.mark.asyncio
+async def test_poll_requests_reauth_only_for_bad_login(setup, monkeypatch):
+    from unittest.mock import Mock
+
+    from custom_components.netcraze_dns.router import LoginError
+
+    start = Mock()
+    monkeypatch.setattr(config_entries.ConfigEntry, "async_start_reauth", start)
+    coordinator = setup.entry.runtime_data
+    Router.login.side_effect = TimeoutError
+    assert (await coordinator.poll())["status"] == "check_failed"
+    start.assert_not_called()
+    Router.login.side_effect = LoginError
+    assert (await coordinator.poll())["status"] == "invalid_auth"
+    start.assert_called_once_with(setup.hass)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "discover,ips,source",
+    [(True, "", "public"), (True, B, "mixed"), (False, B, "manual")],
+)
+async def test_existing_source_roundtrip(setup, discover, ips, source):
+    schema = config_flow.vol.Schema(
+        config_flow.fields({"discover": discover, "candidates": ips})
+    )
+    values = schema({})
+    assert values["ip_source"] == source
+    result = await setup.flow.async_step_settings(values)
+    assert (
+        result["data"]["discover"] == discover and result["data"]["candidates"] == ips
+    )
+
+
+@pytest.mark.asyncio
+async def test_ha_reauth_deduplicated_and_cancelled(setup, monkeypatch):
+    from custom_components.netcraze_dns.router import LoginError
+
+    s = setup
+    manager = s.hass.config_entries.flow
+    f = config_flow.NetcrazeFlow()
+    f.init_step = "reauth"
+    create = AsyncMock(return_value=f)
+    monkeypatch.setattr(type(manager), "async_create_flow", create)
+    Router.login.side_effect = LoginError
+    for _ in range(2):
+        await s.entry.runtime_data.poll()
+        await s.hass.async_block_till_done()
+    create.assert_awaited_once()
+    assert len(manager.async_progress()) == 1
+    manager.async_abort(f.flow_id)
+    assert s.entry.data["password"] == "private-secret"
+    assert not s.changes
+
+
+@pytest.mark.asyncio
+async def test_reauth_validates_read_before_saving(setup, monkeypatch):
+    f = config_flow.NetcrazeFlow()
+    f.hass = setup.hass
+    f.context = {"source": "reauth", "entry_id": setup.entry.entry_id}
+    monkeypatch.setattr(Router, "current", AsyncMock(side_effect=TimeoutError))
+    result = await f.async_step_reauth_confirm(
+        {"username": "new", "password": "replacement"}
+    )
+    assert result["errors"]["base"] == "cannot_connect"
+    assert setup.entry.data["password"] == "private-secret"
+
+
+@pytest.mark.asyncio
+async def test_reauth_preserves_sibling_options_and_journal(setup, monkeypatch):
+    s = setup
+    addr = s.entry.data["router"]
+    guard = s.entry.runtime_data.guard
+    await guard.begin(s.entry.title, (A,), (B,))
+    journal = guard.path.read_bytes()
+    other = config_entries.ConfigEntry(
+        data=dict(
+            s.entry.data,
+            username="other",
+            password="unchanged",
+            hostname="second.example.org",
+        ),
+        discovery_keys=MappingProxyType({}),
+        domain=integration.DOMAIN,
+        version=1,
+        minor_version=1,
+        options={},
+        source="user",
+        subentries_data=None,
+        title="second.example.org",
+        unique_id="second",
+    )
+    s.hass.config_entries._entries[other.entry_id] = other
+    reload = AsyncMock()
+    monkeypatch.setattr(config_entries.ConfigEntries, "async_reload", reload)
+    options = {"apply": True, "interval": 45}
+    s.hass.config_entries.async_update_entry(s.entry, options=options)
+    await s.hass.async_block_till_done()
+    reload.reset_mock()
+    f = config_flow.NetcrazeFlow()
+    f.hass = s.hass
+    f.context = {"source": "reauth", "entry_id": s.entry.entry_id}
+    result = await f.async_step_reauth_confirm(
+        {"username": "api", "password": "rotated"}
+    )
+    await s.hass.async_block_till_done()
+    assert result["reason"] == "reauth_successful"
+    assert s.entry.options == options and s.entry.data["password"] == "rotated"
+    assert other.data["router"] == addr and other.data["password"] == "unchanged"
+    assert guard.path.read_bytes() == journal and not s.changes
+    reload.assert_awaited_once_with(s.entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_change_source_requires_consistent_list(setup):
+    flow = setup.flow
+    form = await flow.async_step_settings()
+    values = form["data_schema"]({"ip_source": "public"})
+    invalid = await flow.async_step_settings(values)
+    assert invalid["errors"] == {"base": "invalid_source"}
+    values["candidates"] = ""
+    result = await flow.async_step_settings(values)
+    assert result["data"]["discover"] and not result["data"]["candidates"]
+    assert not setup.changes

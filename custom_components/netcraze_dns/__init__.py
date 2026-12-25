@@ -85,6 +85,7 @@ class DNSCoordinator(DataUpdateCoordinator):
             await guard.load()
             result = await run(self.settings, guard, preview=preview, approve=approve)
         except LoginError:
+            self.config_entry.async_start_reauth(self.hass)
             result = dict(status="invalid_auth", stage="router", reason="invalid_auth")
         except ExclusionError:
             result = dict(
