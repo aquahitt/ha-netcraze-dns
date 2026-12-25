@@ -169,7 +169,7 @@ async def test_router_pause_restart_and_repair(tmp_path, monkeypatch):
     monkeypatch.setattr(Router, "current", current)
     monkeypatch.setattr(Router, "replace", replace)
     monkeypatch.setattr(Router, "save", save)
-    monkeypatch.setattr(m, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(m, "probe", AsyncMock(return_value=m.Probe()))
     monkeypatch.setattr(m, "router_dns", AsyncMock(return_value=set(new)))
     monkeypatch.setattr(
         config_entries.ConfigEntries, "async_forward_entry_setups", AsyncMock()

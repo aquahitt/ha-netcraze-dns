@@ -113,7 +113,7 @@ def fake(monkeypatch):
 
     monkeypatch.setattr(m, "router_dns", resolve)
     monkeypatch.setattr(m, "discover", AsyncMock(return_value=m.Discovery([NEW], True)))
-    monkeypatch.setattr(m, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(m, "probe", AsyncMock(return_value=m.Probe()))
     return router
 
 
@@ -152,7 +152,7 @@ async def test_manual_only(fake, guard):
 
 @pytest.mark.asyncio
 async def test_no_candidate(fake, guard):
-    m.probe.return_value = False
+    m.probe.return_value = m.Probe(reason="timeout")
     assert (await m.check(CONFIG | {"apply": True}, fake, None, guard))[
         "status"
     ] == "no_candidate"
@@ -161,7 +161,10 @@ async def test_no_candidate(fake, guard):
 
 @pytest.mark.asyncio
 async def test_rollback(fake, guard):
-    m.probe.side_effect = [False, False, True, False]
+    m.probe.side_effect = [m.Probe(reason="timeout")] * 2 + [
+        m.Probe(),
+        m.Probe(reason="timeout"),
+    ]
     assert (await m.check(CONFIG | {"apply": True}, fake, None, guard))[
         "status"
     ] == "rolled_back"
@@ -292,7 +295,7 @@ async def test_protocol():
 
 @pytest.mark.asyncio
 async def test_one_transient_failure(fake, guard):
-    m.probe.side_effect = [False, True]
+    m.probe.side_effect = [m.Probe(reason="timeout"), m.Probe()]
     assert (await m.check(CONFIG | {"apply": True}, fake, None, guard))[
         "status"
     ] == "healthy"

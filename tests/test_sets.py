@@ -58,7 +58,7 @@ def device(monkeypatch):
         return set(r.records[host][-1:])
 
     monkeypatch.setattr(m, "router_dns", dns)
-    monkeypatch.setattr(m, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(m, "probe", AsyncMock(return_value=m.Probe()))
     return r
 
 
@@ -136,7 +136,7 @@ async def test_legacy_and_no_healthy(device, guard):
     legacy = CFG.copy()
     del legacy["max_active"]
     assert (await m.check(legacy, device, None, guard))["status"] == "protected"
-    m.probe.return_value = False
+    m.probe.return_value = m.Probe(reason="timeout")
     assert (await m.check(CFG, device, None, guard))["status"] == "no_candidate"
     assert not device.writes
 
@@ -144,7 +144,9 @@ async def test_legacy_and_no_healthy(device, guard):
 @pytest.mark.asyncio
 async def test_bad_member(device, guard):
     device.records[HOST] = [A, B]
-    m.probe.side_effect = lambda session, config, ip: ip != B
+    m.probe.side_effect = lambda session, config, ip: (
+        m.Probe() if ip != B else m.Probe(reason="timeout")
+    )
     assert (await m.check(CFG, device, None, guard))["status"] == "updated"
     assert device.records[HOST] == [A, C]
 
@@ -266,7 +268,9 @@ async def test_failed_resolvers_and_manual_list(device, guard, monkeypatch):
 @pytest.mark.asyncio
 async def test_partial_still_replaces_failed_ip(device, guard):
     device.records[HOST] = [A, B]
-    m.probe.side_effect = lambda web, config, ip: ip != B
+    m.probe.side_effect = lambda web, config, ip: (
+        m.Probe() if ip != B else m.Probe(reason="timeout")
+    )
     await m.check(FOLLOW, device, PublicDNS(TimeoutError()), guard)
     assert device.saved == [[A, C]]
 
@@ -414,3 +418,80 @@ async def test_partial_discovery_does_not_override_exclusions(device, guard):
 async def test_manual_follow_without_public_dns(device, guard):
     await m.check(CFG | {"follow": True, "candidates": B}, device, None, guard)
     assert device.saved == [[B]]
+
+
+@pytest.mark.asyncio
+async def test_explicit_read_only_does_not_touch_router_or_guard(device, guard):
+    await m.check(CFG | {"strict_dns": True}, device, None, guard)
+    before = guard.path.read_bytes()
+    result = await m.check(CFG, device, None, guard, preview=True)
+    assert result["status"] == "proposed" and result["dns_ips"] == [A]
+    assert guard.path.read_bytes() == before and len(device.writes) == 2
+    assert not device.saved
+
+
+@pytest.mark.asyncio
+async def test_apply_once_uses_normal_transaction(device, guard):
+    c = CFG | {"apply": False}
+    observed = []
+
+    def approve(plan):
+        observed.append(plan["candidate_ips"])
+        return True
+
+    result = await m.check(c, device, None, guard, approve=approve)
+    assert observed and result["status"] == "updated"
+    assert device.saved == [[A, B]] and result["dns_ips"] == [B]
+    assert not c["apply"] and guard.pending is None
+
+
+@pytest.mark.asyncio
+async def test_apply_once_still_rolls_back(device, guard):
+    result = await m.check(
+        CFG | {"apply": False, "strict_dns": True},
+        device,
+        None,
+        guard,
+        approve=lambda _: True,
+    )
+    assert result["status"] == "rolled_back" and result["reason"] == "dns_mismatch"
+    assert device.records[HOST] == [A] and not device.saved and guard.pending is None
+
+
+@pytest.mark.asyncio
+async def test_apply_once_never_bypasses_pending(device, guard):
+    await guard.begin("other.example.org", [D], [D, B])
+    result = await m.check(
+        CFG | {"apply": False}, device, None, guard, approve=lambda _: True
+    )
+    assert result["status"] == "proposed" and not device.writes
+    assert guard.pending["host"] == "other.example.org"
+
+
+@pytest.mark.asyncio
+async def test_approval_changed_while_journaling(device, guard):
+    votes = iter([True, False])
+    result = await m.check(
+        CFG | {"apply": False}, device, None, guard, approve=lambda _: next(votes)
+    )
+    assert (
+        result["status"] == "proposed" and not device.writes and guard.pending is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_shot_rolls_back_if_written_order_changes(guard, device, monkeypatch):
+    original = device._execute
+
+    async def reversed_order(command):
+        value = await original(command)
+        if command.startswith("ip host"):
+            device.records[HOST].reverse()
+        return value
+
+    monkeypatch.setattr(device, "_execute", reversed_order)
+    result = await m.check(
+        CFG | {"apply": False}, device, None, guard, approve=lambda _: True
+    )
+    assert result["status"] == "rolled_back" and device.records[HOST] == [A]
+    assert not device.saved

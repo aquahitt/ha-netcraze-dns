@@ -1,0 +1,310 @@
+"""Exercise real HA options flow and router transaction boundaries."""
+
+import asyncio
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+from homeassistant import config_entries
+from homeassistant.core import HomeAssistant
+
+from custom_components import netcraze_dns as integration
+from custom_components.netcraze_dns import config_flow, monitor
+from custom_components.netcraze_dns.router import Router
+
+A, B, C = "1.1.1.1", "8.8.8.8", "9.9.9.9"
+
+
+@pytest_asyncio.fixture
+async def setup(tmp_path, monkeypatch):
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    hass.config.language = "ru"
+    entry = config_entries.ConfigEntry(
+        data=dict(
+            router="192.168.1.1",
+            hostname="test.example.org",
+            username="api",
+            password="private-secret",
+            scheme="https",
+            tls=True,
+            path="/",
+            candidates=f"{B},{C}",
+            avoid="other.example.org",
+            discover=False,
+            interval=30,
+            apply=False,
+            max_active=1,
+        ),
+        discovery_keys=MappingProxyType({}),
+        domain=integration.DOMAIN,
+        version=1,
+        minor_version=1,
+        state=config_entries.ConfigEntryState.SETUP_IN_PROGRESS,
+        options={},
+        source="user",
+        subentries_data=None,
+        title="test.example.org",
+        unique_id="fixture",
+    )
+    state = SimpleNamespace(
+        records=(A,),
+        bad={A},
+        changes=[],
+        saved=[],
+        excluded={"4.4.4.4"},
+        entry=entry,
+        hass=hass,
+    )
+
+    async def replace(router, expected, target):
+        assert state.records == expected
+        assert not entry.data["apply"] and not entry.options.get("apply")
+        state.changes.append((expected, target))
+        state.records = target
+        router.recoverable = (target,)
+        return target
+
+    async def current(router):
+        return state.records
+
+    async def save(router):
+        state.saved.append(state.records)
+
+    async def dns(ip, host):
+        return state.excluded if host == "other.example.org" else set(state.records)
+
+    async def probe(web, c, ip):
+        return monitor.Probe(reason="timeout") if ip in state.bad else monitor.Probe()
+
+    monkeypatch.setattr(Router, "login", AsyncMock())
+    monkeypatch.setattr(Router, "current", current)
+    monkeypatch.setattr(Router, "replace", replace)
+    monkeypatch.setattr(Router, "save", save)
+    monkeypatch.setattr(monitor, "probe", probe)
+    monkeypatch.setattr(monitor, "router_dns", dns)
+    monkeypatch.setattr(
+        config_entries.ConfigEntries, "async_forward_entry_setups", AsyncMock()
+    )
+    hass.config_entries._entries[entry.entry_id] = entry
+    await integration.async_setup_entry(hass, entry)
+    object.__setattr__(entry, "state", config_entries.ConfigEntryState.LOADED)
+    flow = config_flow.DNSOptions()
+    flow.hass = hass
+    flow.handler = entry.entry_id
+    state.flow = flow
+    yield state
+    await entry.runtime_data.async_shutdown()
+    await hass.async_stop(force=True)
+
+
+@pytest.mark.asyncio
+async def test_menu_and_inspection(setup):
+    s = setup
+    assert (await s.flow.async_step_init())["menu_options"] == [
+        "inspect",
+        "apply_once",
+        "settings",
+    ]
+    form = await s.flow.async_step_inspect()
+    assert form["step_id"] == "result"
+    text = str(form["description_placeholders"])
+    assert (
+        "тайм-аут" in text.lower()
+        and A in text
+        and B in text
+        and "private-secret" not in text
+    )
+    assert not s.changes
+    assert "apply" in (await s.flow.async_step_settings())["data_schema"].schema
+    assert s.entry.runtime_data.data["reason"] == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_confirm_exactly_once(setup):
+    s = setup
+    form = await s.flow.async_step_apply_once()
+    assert form["step_id"] == "confirm"
+    info = form["description_placeholders"]
+    assert info["remove"] == A and info["add"] == B and info["keep"] == "—"
+    assert not s.changes
+    unconfirmed = await s.flow.async_step_confirm({"confirm": False})
+    assert unconfirmed["errors"] and not s.changes
+    results = await asyncio.gather(
+        *(s.flow.async_step_confirm({"confirm": True}) for _ in range(2))
+    )
+    assert s.saved == [(B,)] and s.changes == [((A,), (B,))]
+    assert any(B in str(r.get("description_placeholders")) for r in results)
+    assert s.entry.runtime_data.data["status"] == "updated"
+    assert s.entry.runtime_data.data["automatic"] is False and not s.entry.options
+    s.bad.add(B)
+    assert (await s.entry.runtime_data.update_method())["status"] == "proposed"
+    assert len(s.changes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "target",
+        "source",
+        "recovery",
+        "exclusion",
+        "expiry",
+        "settings",
+        "pending",
+        "source_order",
+    ],
+)
+async def test_stale_or_unsafe_approval_never_writes(setup, change, monkeypatch):
+    s = setup
+    if change == "source_order":
+        s.records = (A, "4.2.2.1")
+        s.bad.add("4.2.2.1")
+    form = await s.flow.async_step_apply_once()
+    assert form["step_id"] == "confirm"
+    if change == "target":
+        s.bad.add(B)
+    if change == "source":
+        s.records = ()
+    if change == "source_order":
+        s.records = s.records[::-1]
+    if change == "recovery":
+        s.bad.clear()
+    if change == "exclusion":
+        s.excluded = {"4.2.2.2"}
+    if change == "expiry":
+        monkeypatch.setattr(config_flow, "monotonic", lambda: float("inf"))
+    if change == "settings":
+        object.__setattr__(s.entry, "options", MappingProxyType({"path": "/different"}))
+    if change == "pending":
+        await integration.router_guard(s.hass, s.entry.data["router"]).begin(
+            "other.example.org", [B], [C]
+        )
+    result = await s.flow.async_step_confirm({"confirm": True})
+    assert result["type"] == "abort" or result["step_id"] == "result"
+    if change == "target":
+        assert C in str(result["description_placeholders"])
+    if change == "recovery":
+        assert "замена не нужна" in str(result["description_placeholders"]).lower()
+    await s.flow.async_step_confirm({"confirm": True})
+    assert not s.saved and not s.changes
+
+
+@pytest.mark.asyncio
+async def test_auto_only_offers_read_only_check(setup):
+    s = setup
+    object.__setattr__(s.entry, "options", MappingProxyType({"apply": True}))
+    assert "apply_once" not in (await s.flow.async_step_init())["menu_options"]
+    assert (await s.flow.async_step_apply_once())["type"] == "abort"
+    assert not s.changes
+
+
+@pytest.mark.asyncio
+async def test_real_auto_preview_is_read_only(setup):
+    s = setup
+    object.__setattr__(s.entry, "options", MappingProxyType({"apply": True}))
+    coordinator = integration.DNSCoordinator(s.hass, s.entry)
+    s.entry.runtime_data = coordinator
+    form = await s.flow.async_step_inspect()
+    assert (
+        form["step_id"] == "result" and form["description_placeholders"]["target"] == B
+    )
+    assert not s.changes and not s.saved and not coordinator.guard.path.exists()
+    await coordinator.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dns_failure_refuses_confirmation_with_guidance(setup, monkeypatch):
+    monkeypatch.setattr(
+        monitor, "router_dns", AsyncMock(side_effect=[setup.excluded, TimeoutError()])
+    )
+    result = await setup.flow.async_step_apply_once()
+    assert result["step_id"] == "result" and not setup.changes
+    assert "DNS" in result["description_placeholders"]["action"]
+
+
+@pytest.mark.asyncio
+async def test_confirmation_after_drift_publishes_new_proposal(setup):
+    await setup.flow.async_step_apply_once()
+    setup.bad.add(B)
+    await setup.flow.async_step_confirm({"confirm": True})
+    assert setup.entry.runtime_data.data["candidate_ips"] == [C]
+    assert not setup.changes
+
+
+@pytest.mark.asyncio
+async def test_settings_persist_but_preview_does_not_change_them(setup):
+    flow = setup.flow
+    settings = await flow.async_step_settings()
+    values = settings["data_schema"]({"notify": True, "notify_after": 3})
+    result = await flow.async_step_settings(values)
+    assert result["data"]["notify_after"] == 3 and not result["data"]["apply"]
+    assert "password" not in result["data"]
+    await flow.async_step_inspect()
+    result = await flow.async_step_result({})
+    assert result["data"] == setup.entry.options and not setup.changes
+
+
+@pytest.mark.asyncio
+async def test_automatic_button_label_and_unique_id(setup):
+    from custom_components.netcraze_dns.button import DNSButtonEntity
+
+    s = setup
+    first = DNSButtonEntity(s.entry)
+    object.__setattr__(s.entry, "options", MappingProxyType({"apply": True}))
+    coordinator = integration.DNSCoordinator(s.hass, s.entry)
+    s.entry.runtime_data = coordinator
+    second = DNSButtonEntity(s.entry)
+    assert first.unique_id == second.unique_id
+    assert (
+        "автозапись" in second.name.lower() and "автозапись" not in first.name.lower()
+    )
+    await coordinator.async_shutdown()
+
+
+def test_translation_keys_and_placeholders():
+    import json
+    from pathlib import Path
+    from string import Formatter
+
+    root = Path(config_flow.__file__).parent
+    strings = json.loads((root / "strings.json").read_text())
+    assert json.loads((root / "translations/en.json").read_text()) == strings
+
+    def fields(tree):
+        if isinstance(tree, str):
+            return sorted(name for _, name, _, _ in Formatter().parse(tree) if name)
+        return {key: fields(val) for key, val in tree.items()}
+
+    assert fields(json.loads((root / "translations/ru.json").read_text())) == fields(
+        strings
+    )
+    options = strings["options"]["step"]
+    assert set(options["init"]["menu_options"]) == {"settings", "apply_once", "inspect"}
+    assert set(options["settings"]["data"]) == {str(k) for k in config_flow.fields({})}
+    assert {"confirm", "result"} <= options.keys()
+
+
+@pytest.mark.asyncio
+async def test_ha_options_manager_confirmation_and_close(setup, monkeypatch):
+    """Let Core perform step dispatch and schema validation."""
+    manager = setup.hass.config_entries.options
+    monkeypatch.setattr(
+        type(manager),
+        "async_create_flow",
+        AsyncMock(return_value=config_flow.DNSOptions()),
+    )
+    menu = await manager.async_init(setup.entry.entry_id)
+    flow_id = menu["flow_id"]
+    preview = await manager.async_configure(flow_id, {"next_step_id": "apply_once"})
+    assert preview["step_id"] == "confirm" and not setup.changes
+    result = await manager.async_configure(flow_id, {"confirm": True})
+    assert (
+        result["step_id"] == "result" and result["description_placeholders"]["dns"] == B
+    )
+    assert result["description_placeholders"]["status"] == "updated"
+    closed = await manager.async_configure(flow_id, {})
+    assert closed["type"] == "create_entry" and not setup.entry.options
+    assert setup.saved == [(B,)] and setup.entry.data["apply"] is False

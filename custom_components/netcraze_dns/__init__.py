@@ -11,8 +11,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .guard import WriteGuard
-from .monitor import NETWORK_ERRORS, run
+from .monitor import NETWORK_ERRORS, ExclusionError, run
+from .notifications import Notifications
 from .router import LoginError, RouterError, router_address
+from .summary import describe, explanation
 
 DOMAIN = "netcraze_dns"
 PLATFORMS = [Platform.SENSOR, Platform.BUTTON]
@@ -45,43 +47,77 @@ def report_pending(hass, ip, pending):
     )
 
 
+class DNSCoordinator(DataUpdateCoordinator):
+    """Serialize scheduled checks, read-only inspections and approved writes."""
+
+    def __init__(self, hass, entry):
+        self.settings = {**entry.data, **entry.options}
+        self.notices = Notifications(hass, entry.entry_id)
+        self.guard = router_guard(hass, self.settings["router"])
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=entry.title,
+            config_entry=entry,
+            update_interval=timedelta(minutes=self.settings["interval"]),
+            update_method=self.poll,
+        )
+
+    async def poll(self):
+        async with self.guard.lock:
+            data = await self._evaluate()
+            await self.notices.process(data, self.settings)
+            return data
+
+    async def manual(self, approve=None):
+        async with self.guard.lock:
+            result = await self._evaluate(preview=approve is None, approve=approve)
+            if approve is not None:
+                if result["status"] != "proposed":
+                    await self.notices.process(result, self.settings)
+                self.async_set_updated_data(result)
+            return result
+
+    async def _evaluate(self, *, preview=False, approve=None):
+        guard = self.guard
+        ip = self.settings["router"]
+        try:
+            await guard.load()
+            result = await run(self.settings, guard, preview=preview, approve=approve)
+        except LoginError:
+            result = dict(status="invalid_auth", stage="router", reason="invalid_auth")
+        except ExclusionError:
+            result = dict(
+                status="check_failed", stage="policy", reason="exclusion_error"
+            )
+        except HomeAssistantError:
+            _LOGGER.exception("Cannot access DNS write journal for %s", ip)
+            result = dict(
+                status="check_failed", stage="journal", reason="journal_error"
+            )
+        except (RouterError, *NETWORK_ERRORS):
+            result = dict(status="check_failed", stage="router", reason="router_error")
+        finally:
+            if guard.pending is not None:
+                report_pending(self.hass, ip, guard.pending)
+        if guard.pending and guard.pending["host"] == self.settings.get("hostname"):
+            result["_interrupted"] = True
+        result.setdefault("dns_status", "not_checked")
+        result.update(
+            checked_at=dt_util.utcnow().isoformat(),
+            automatic=self.settings["apply"],
+            writes_paused=guard.pending is not None
+            or result.get("reason") == "journal_error",
+        )
+        ru = self.hass.config.language.startswith("ru")
+        result.update(
+            explanation=explanation(result, ru), next_action=describe(result, ru)
+        )
+        return result
+
+
 async def async_setup_entry(hass, entry):
-    settings = {**entry.data, **entry.options}
-    ip = settings["router"]
-    guard = router_guard(hass, ip)
-
-    async def update():
-        async with guard.lock:
-            storage_error = False
-            try:
-                await guard.load()
-                result = await run(settings, guard)
-            except LoginError:
-                result = {"status": "invalid_auth"}
-            except HomeAssistantError:
-                _LOGGER.exception("Cannot access DNS write journal for %s", ip)
-                storage_error = True
-                result = {"status": "check_failed"}
-            except (RouterError, *NETWORK_ERRORS):
-                result = {"status": "check_failed"}
-            finally:
-                if guard.pending is not None:
-                    report_pending(hass, ip, guard.pending)
-            return {
-                **result,
-                "checked_at": dt_util.utcnow().isoformat(),
-                "automatic": settings["apply"],
-                "writes_paused": storage_error or guard.pending is not None,
-            }
-
-    entry.runtime_data = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=entry.title,
-        config_entry=entry,
-        update_interval=timedelta(minutes=settings["interval"]),
-        update_method=update,
-    )
+    entry.runtime_data = DNSCoordinator(hass, entry)
     await entry.runtime_data.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_reload))
@@ -94,3 +130,7 @@ async def _reload(hass, entry):
 
 async def async_unload_entry(hass, entry):
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass, entry):
+    await Notifications(hass, entry.entry_id).store.async_remove()

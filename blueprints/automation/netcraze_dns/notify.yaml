@@ -1,0 +1,39 @@
+blueprint:
+  name: Netcraze DNS Monitor · Уведомления на телефон
+  description: >-
+    Выберите датчик статуса Netcraze DNS Monitor 0.3.0+ и телефон с приложением Home Assistant.
+    Порог задаётся в параметрах домена. Сообщение включает имя датчика.
+    Включать уведомления внутри HA для этого не нужно.
+  domain: automation
+  source_url: https://github.com/aquahitt/ha-netcraze-dns/blob/main/blueprints/automation/netcraze_dns/notify.yaml
+  input:
+    sensor:
+      name: Датчик статуса DNS
+      selector:
+        entity:
+          filter:
+            domain: sensor
+            integration: netcraze_dns
+    phone:
+      name: Телефон
+      selector:
+        device:
+          filter:
+            integration: mobile_app
+mode: queued
+triggers:
+  - trigger: state
+    entity_id: !input sensor
+    attribute: checked_at
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.to_state is not none
+         and trigger.to_state.state not in ['unknown', 'unavailable']
+         and trigger.to_state.attributes.get('notice') in ['critical', 'problem', 'proposal', 'updated', 'recovered']
+         and trigger.to_state.attributes.get('notice_message', '') | length > 0 }}
+actions:
+  - domain: mobile_app
+    type: notify
+    device_id: !input phone
+    message: "{{ trigger.to_state.name }} · {{ trigger.to_state.attributes.notice_message }}"

@@ -22,4 +22,8 @@ class DNSSensorEntity(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        return {k: v for k, v in self.coordinator.data.items() if k != "status"}
+        return {
+            k: v
+            for k, v in self.coordinator.data.items()
+            if k != "status" and not k.startswith("_")
+        }

@@ -2,6 +2,8 @@
 
 import asyncio
 import re
+import ssl
+from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 from typing import NamedTuple
 
@@ -69,6 +71,8 @@ async def router_dns(router, host):
     reply = await dns.asyncquery.udp(query, router, timeout=4)
     if reply.flags & dns.flags.TC:
         reply = await dns.asyncquery.tcp(query, router, timeout=4)
+    if reply.rcode() == dns.rcode.NXDOMAIN:
+        return set()
     if reply.rcode() != dns.rcode.NOERROR:
         raise RouterError
     return {
@@ -125,15 +129,29 @@ async def discover(session, host):
     return Discovery(ips[:16], len(ips) <= 16 and all(a.complete for a in answers))
 
 
+@dataclass(frozen=True)
+class Probe:
+    stage: str = "page"
+    reason: str = "ok"
+    http_status: int | None = None
+
+    def __bool__(self):
+        return self.reason == "ok"
+
+
+class ExclusionError(RouterError):
+    """An excluded hostname could not be checked."""
+
+
 async def probe(session, c, ip):
     """Connect to the candidate itself. Host and TLS identity stay on the hostname."""
     host = name(c["hostname"])
     scheme = c["scheme"]
     port = c.get("port", 0) or (443 if scheme == "https" else 80)
     authority = host if port == (443 if scheme == "https" else 80) else f"{host}:{port}"
-    for path, marker in (
-        (c["path"] or "/", c.get("marker", "")),
-        (c.get("asset", ""), ""),
+    for stage, path, marker in (
+        ("page", c["path"] or "/", c.get("marker", "")),
+        ("asset", c.get("asset", ""), ""),
     ):
         if not path:
             continue
@@ -145,17 +163,23 @@ async def probe(session, c, ip):
                 allow_redirects=False,
             ) as resp:
                 if resp.status != 200:
-                    return False
+                    return Probe(stage, "http_status", resp.status)
                 data = bytearray()
                 async for chunk in resp.content.iter_chunked(8192):
                     data.extend(chunk)
                     if not marker or marker.encode() in data or len(data) >= 65536:
                         break
-                if not data or marker.encode() not in data:
-                    return False
+                if not data:
+                    return Probe(stage, "empty_body", 200)
+                if marker.encode() not in data[:65536]:
+                    return Probe(stage, "marker_missing", 200)
+        except TimeoutError:
+            return Probe(stage, "timeout")
+        except (ssl.SSLError, aiohttp.ClientSSLError):
+            return Probe(stage, "tls_error")
         except NETWORK_ERRORS:
-            return False
-    return True
+            return Probe(stage, "connection_error")
+    return Probe(http_status=200)
 
 
 async def transaction(router, old, new, verify):
@@ -196,63 +220,57 @@ async def transaction(router, old, new, verify):
         return result
 
 
-async def check(c, router, web, guard):
-    host = name(c["hostname"])
-    old = await router.current()
-    strict = c.get("strict_dns", False)
-    if not strict or not c["apply"]:
-        await guard.reset_strict(host)
-    limit = c.get("max_active", 1)
-    result = {
-        "current_ips": list(old),
-        "candidate_ips": [],
-        "current_ip": old[0] if old else None,
-        "candidate_ip": None,
-        "dns_ips": [],
-        "max_active": limit,
-    }
-    manual = items(c.get("candidates", ""))
-    if (len(old) > 1 and "max_active" not in c) or any(
-        ip == c["router"] or (not IPv4Address(ip).is_global and ip not in manual)
-        for ip in old
-    ):
-        return result | {"status": "protected"}
+async def _exclusions(c):
     excluded = []
     for item in items(c.get("avoid", "")):
         try:
             excluded.append(IPv4Network(item))
         except ValueError:
-            resolved = await router_dns(c["router"], item)
+            try:
+                resolved = await router_dns(c["router"], item)
+            except (RouterError, *NETWORK_ERRORS) as exc:
+                raise ExclusionError from exc
             if not resolved:
-                raise RouterError from None
+                raise ExclusionError from None
             excluded.extend(IPv4Network(ip) for ip in resolved)
+    return excluded
 
-    def allowed(ip):
-        return not any(IPv4Address(ip) in block for block in excluded)
 
-    async def dns_matches(ips):
-        answers = await router_dns(c["router"], host)
-        result["dns_ips"] = sorted(answers)
-        return bool(answers) and (
-            answers == set(ips) if strict else answers.issubset(ips)
+def _record(result, ip, role, outcome, attempts):
+    item = dict(
+        ip=ip,
+        role=role,
+        ok=bool(outcome),
+        attempts=attempts,
+        stage=outcome.stage,
+        reason=outcome.reason,
+        http_status=outcome.http_status,
+    )
+    result["_checks"].append(item)
+    if not outcome and ("reason" not in result or role == "verify"):
+        result.update(
+            stage=outcome.stage,
+            reason=outcome.reason,
+            http_status=outcome.http_status,
         )
+    return bool(outcome)
 
-    strict_mismatch = False
 
-    async def verify(ips):
-        nonlocal strict_mismatch
-        if not await dns_matches(ips):
-            strict_mismatch = strict
-            return False
-        for ip in ips:
-            if not await probe(web, c, ip):
-                return False
-        return True
+async def _check_ip(web, c, excluded, result, ip, role):
+    if any(IPv4Address(ip) in network for network in excluded):
+        return _record(result, ip, role, Probe("policy", "excluded"), 0)
+    outcome = await probe(web, c, ip)
+    attempts = 1
+    if not outcome and role == "current":
+        outcome = await probe(web, c, ip)
+        attempts = 2
+    return _record(result, ip, role, outcome, attempts)
 
-    healthy = []
-    for ip in old:
-        if allowed(ip) and (await probe(web, c, ip) or await probe(web, c, ip)):
-            healthy.append(ip)
+
+async def _select(c, host, old, manual, web, result, test_ip):
+    """Keep reachable records first, then try manual and discovered candidates."""
+    limit = result["max_active"]
+    healthy = [ip for ip in old if await test_ip(ip, "current")]
     follow = c.get("follow", False)
     choices = manual.copy()
     if c["discover"] and (follow or len(healthy) < limit):
@@ -267,23 +285,123 @@ async def check(c, router, web, guard):
     for ip in dict.fromkeys(choices):
         if len(target) >= limit:
             break
-        if ip not in old and allowed(ip) and await probe(web, c, ip):
+        if ip not in old and await test_ip(ip, "candidate"):
             target.append(ip)
-    if not target:
-        return result | {"status": "no_candidate"}
-    if set(target) == set(old):
+    if target and set(target) != set(old) and len(healthy) == len(old):
+        why = (
+            "limit"
+            if len(old) > limit
+            else "follow"
+            if set(old) - set(target)
+            else "add"
+        )
+        result.update(stage="selection", reason=why, http_status=None)
+    return target
+
+
+async def check(c, router, web, guard, *, preview=False, approve=None):
+    host = name(c["hostname"])
+    old = await router.current()
+    strict = c.get("strict_dns", False)
+    if not preview and approve is None and (not strict or not c["apply"]):
         await guard.reset_strict(host)
-        matches = await dns_matches(old) or await dns_matches(old)
-        return result | {"status": "healthy" if matches else "dns_mismatch"}
+    limit = c.get("max_active", 1)
+    result = {
+        "current_ips": list(old),
+        "candidate_ips": [],
+        "current_ip": old[0] if old else None,
+        "candidate_ip": None,
+        "dns_ips": [],
+        "max_active": limit,
+        "pinned_count": len(old),
+        "dns_status": "not_checked",
+        "_checks": [],
+    }
+
+    def finish(status, stage=None, reason=None):
+        if reason:
+            result.update(stage=stage, reason=reason, http_status=None)
+        return result | {"status": status}
+
+    manual = items(c.get("candidates", ""))
+    if (len(old) > 1 and "max_active" not in c) or any(
+        ip == c["router"] or (not IPv4Address(ip).is_global and ip not in manual)
+        for ip in old
+    ):
+        return finish("protected", "policy", "protected")
+    excluded = await _exclusions(c)
+    result["_excluded"] = sorted(map(str, excluded))
+
+    async def test_ip(ip, role):
+        return await _check_ip(web, c, excluded, result, ip, role)
+
+    async def dns_matches(ips):
+        try:
+            answers = await router_dns(c["router"], host)
+        except (RouterError, *NETWORK_ERRORS):
+            result.update(dns_status="error", dns_ips=[])
+            return False
+        result["dns_ips"] = sorted(answers)
+        result["dns_status"] = "answer" if answers else "empty"
+        return bool(answers) and (
+            answers == set(ips) if strict else answers.issubset(ips)
+        )
+
+    strict_mismatch = False
+
+    async def verify(ips):
+        nonlocal strict_mismatch
+        if approve is not None and list(ips) != target:
+            result.update(stage="router", reason="order_changed")
+            return False
+        if not await dns_matches(ips):
+            failed = result["dns_status"] == "error"
+            strict_mismatch = strict and not failed
+            result.update(
+                stage="dns",
+                reason="dns_error" if failed else "dns_mismatch",
+                http_status=None,
+            )
+            return False
+        for ip in ips:
+            if not await test_ip(ip, "verify"):
+                return False
+        return True
+
+    target = await _select(c, host, old, manual, web, result, test_ip)
+    if not target:
+        await dns_matches(old)
+        if "reason" not in result:
+            return finish("no_candidate", "discovery", "no_addresses")
+        return finish("no_candidate")
+    if set(target) == set(old):
+        if not preview and approve is None:
+            await guard.reset_strict(host)
+        if await dns_matches(old) or await dns_matches(old):
+            return finish("healthy", "dns", "ok")
+        if result["dns_status"] == "error":
+            return finish("check_failed", "dns", "dns_error")
+        return finish("dns_mismatch", "dns", "dns_mismatch")
     result.update(candidate_ips=target, candidate_ip=target[0])
-    if not c["apply"] or guard.pending is not None:
-        return result | {"status": "proposed"}
+    # A manual request must never fall through to the automatic write path.
+    if preview or guard.pending is not None or (approve is None and not c["apply"]):
+        await dns_matches(old)
+        return finish("proposed")
+    if approve is not None:
+        await dns_matches(old)
+        if c["apply"] or result["dns_status"] == "error" or not approve(result):
+            return finish("proposed")
     if strict and guard.strict.get(host) == [list(old), sorted(target)]:
         await dns_matches(old)
-        return result | {"status": "dns_mismatch", "strict_retry_paused": True}
+        result["strict_retry_paused"] = True
+        return finish("dns_mismatch", "dns", "dns_mismatch")
     if await router.current() != old:
-        return result | {"status": "changed_externally"}
+        return finish("changed_externally", "router", "changed_externally")
     await guard.begin(host, old, target)
+    if approve is not None and not approve(result):
+        await guard.finish()
+        return finish("proposed")
+    result.update(stage="router", reason="write_failed", http_status=None)
     state = await transaction(router, old, tuple(target), verify)
     if state != "rollback_failed":
         await guard.finish(strict_mismatch=strict_mismatch)
@@ -291,15 +409,18 @@ async def check(c, router, web, guard):
             result["strict_retry_paused"] = True
     if state == "updated":
         actual = router.recoverable[-1]
-        result.update(current_ips=list(actual), current_ip=actual[0])
-    elif state == "rollback_failed":
-        result.update(current_ips=None, current_ip=None, dns_ips=None)
-    else:
-        result["dns_ips"] = None
-    return result | {"status": state}
+        result.update(
+            current_ips=list(actual), current_ip=actual[0], pinned_count=len(actual)
+        )
+        return finish(state, "router", "updated")
+    result.update(dns_ips=None, dns_status="not_checked")
+    if state == "rollback_failed":
+        result.update(current_ips=None, current_ip=None, pinned_count=None)
+        return finish(state, "router", "rollback_failed")
+    return finish(state)
 
 
-async def run(c, guard):
+async def run(c, guard, *, preview=False, approve=None):
     validate(c)
     async with (
         router_session() as private,
@@ -311,4 +432,4 @@ async def run(c, guard):
     ):
         router = Router(private, c)
         await router.login(c["username"], c["password"])
-        return await check(c, router, web, guard)
+        return await check(c, router, web, guard, preview=preview, approve=approve)
