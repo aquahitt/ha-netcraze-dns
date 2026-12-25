@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; img-src 'self'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; connect-src 'none'"
+  />
+  <meta name="referrer" content="no-referrer" />
+  <meta
+    name="description"
+    content="Смоделируйте сбой DNS и разовую замену IP в Netcraze DNS Monitor для Home Assistant. Без пароля и доступа к роутеру."
+  />
+  <link rel="icon" href="mark.svg" />
+  <title>Демо · Netcraze DNS Monitor для Home Assistant</title>
+  <link rel="stylesheet" href="demo.css" />
+  <script defer src="demo.js"></script>
+  <main>
+    <header>
+      <strong
+        ><img src="mark.svg" width="34" height="34" alt="" /> Netcraze DNS
+        Monitor</strong
+      >
+      <nav>
+        <a href="https://github.com/aquahitt/ha-netcraze-dns">GitHub ↗</a>
+        <a
+          id="install"
+          href="https://github.com/aquahitt/ha-netcraze-dns#первый-запуск"
+          >Как установить →</a
+        >
+      </nav>
+    </header>
+    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.3.0</div>
+    <h1>Что делать, если IP не отвечает?</h1>
+    <p>
+      Подставьте свои адреса или оставьте пример. Выберите сценарий и
+      посмотрите, что предложит Home Assistant.
+    </p>
+    <p class="note">
+      <strong>Только симуляция.</strong> Демо не отправляет и не сохраняет
+      введённые данные. Оно не подключается к роутеру и не запрашивает пароль.
+    </p>
+    <noscript>Чтобы попробовать демо, включите JavaScript.</noscript>
+    <div class="grid">
+      <section>
+        <div class="row">
+          <h2><small>01</small> Ваш домен</h2>
+          <button id="reset">Сбросить</button>
+        </div>
+        <p>Режим наблюдения · HTTPS · один закреплённый IP</p>
+        <fieldset id="fields">
+          <label
+            >Домен без схемы и пути<input
+              id="domain"
+              value="media.example.org"
+              maxlength="253"
+              autocomplete="off"
+              spellcheck="false"
+          /></label>
+          <div class="pair">
+            <label
+              >Текущий IPv4<input
+                id="current"
+                value="10.0.0.11"
+                autocomplete="off"
+                maxlength="15"
+            /></label>
+            <label
+              >Запасной IPv4<input
+                id="backup"
+                value="10.0.0.12"
+                autocomplete="off"
+                maxlength="15"
+            /></label>
+          </div>
+          <label
+            >Интервал проверки, мин (5–1440)<input
+              id="interval"
+              value="30"
+              type="number"
+              min="5"
+              max="1440"
+              autocomplete="off"
+          /></label>
+          <label
+            ><input type="checkbox" id="alerts" autocomplete="off" />
+            Уведомления в Home Assistant</label
+          >
+          <label id="threshold-row" hidden
+            >Порог оповещения, проверок подряд (1–10)<input
+              id="threshold"
+              type="number"
+              min="1"
+              max="10"
+              value="2"
+              autocomplete="off"
+          /></label>
+        </fieldset>
+        <p id="error" role="alert"></p>
+        <details>
+          <summary>Как заполнить форму в HA</summary>
+          <p>
+            В HA оба IP указывают через запятую в поле «IPv4 по порядку
+            предпочтения». Текущий адрес интеграция читает с роутера. Для
+            локальных имён отключите публичный поиск. В этом примере он
+            выключен.
+          </p>
+        </details>
+        <a class="jump" href="#simulation">К результату ↓</a>
+      </section>
+      <section id="simulation">
+        <h2><small>02</small> Выберите сценарий</h2>
+        <div id="cases" role="group" aria-label="Сценарий">
+          <button data-case="ok">Всё работает</button>
+          <button data-case="fail">Отказ IP</button>
+          <button data-case="down">Оба недоступны</button>
+          <button data-case="paused">Сбой отката</button>
+        </div>
+        <div aria-live="polite" aria-atomic="true">
+          <p id="invalid" hidden>Исправьте данные в разделе «Ваш домен».</p>
+          <div id="result">
+            <div class="row">
+              <strong id="host" tabindex="-1"></strong><code id="status"></code>
+            </div>
+            <div class="route">
+              <div>Ответ DNS<b id="dns"></b></div>
+              <span aria-hidden="true">→</span>
+              <div>Предложение<b id="next"></b></div>
+            </div>
+            <div class="row">
+              <samp id="first"></samp><span id="probe1"></span>
+            </div>
+            <div class="row">
+              <samp id="second"></samp><span id="probe2"></span>
+            </div>
+            <p id="reason"></p>
+            <div id="notice"></div>
+            <button class="primary" id="apply">
+              Применить предложение один раз
+            </button>
+            <button id="again" hidden>Повторить сценарий</button>
+            <div id="review" hidden>
+              <strong id="diff"></strong>
+              <p>
+                В HA предложение действует 5 минут. При изменении адресов нужна
+                новая сверка. Роутер сохранит всю текущую конфигурацию. В демо
+                время не ограничено.
+              </p>
+              <button id="confirm" class="primary">Подтвердить в демо</button>
+              <button id="cancel">Отмена</button>
+            </div>
+            <p>Автозапись выключена · изменения только в демо</p>
+          </div>
+        </div>
+      </section>
+    </div>
+    <footer>
+      <strong>Готовы попробовать на своём роутере?</strong>
+      <a href="https://github.com/aquahitt/ha-netcraze-dns#первый-запуск"
+        >Установка в Home Assistant →</a
+      >
+    </footer>
+    <p>
+      Независимая интеграция сообщества. Для настоящей проверки нужны
+      совместимый роутер и доступ к нему из HA. Для локального домена отключите
+      публичный поиск в HA, иначе имя будет передано Google и Cloudflare.
+    </p>
+  </main>
+</html>
