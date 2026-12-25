@@ -3,6 +3,7 @@
 import asyncio
 import re
 from ipaddress import IPv4Address, IPv4Network
+from typing import NamedTuple
 
 import aiohttp
 import dns.asyncquery
@@ -78,7 +79,14 @@ async def router_dns(router, host):
     }
 
 
+class Discovery(NamedTuple):
+    ips: list[str]
+    complete: bool
+
+
 async def discover(session, host):
+    """A partial answer can supply alternatives but cannot prove an IP is gone."""
+
     async def fetch(url):
         result = []
         try:
@@ -89,22 +97,32 @@ async def discover(session, host):
                 allow_redirects=False,
             ) as resp:
                 if resp.status != 200:
-                    return []
+                    return Discovery([], False)
                 body = await resp.json(content_type=None)
-                if not isinstance(body, dict) or body.get("Status") != 0:
-                    return []
+                if (
+                    not isinstance(body, dict)
+                    or type(body.get("Status")) is not int
+                    or body["Status"] != 0
+                ):
+                    return Discovery([], False)
+                complete = body.get("TC", False) is False
                 for item in body.get("Answer", []):
-                    if item.get("type") == 1:
+                    if type(item["type"]) is not int or not isinstance(
+                        item["data"], str
+                    ):
+                        complete = False
+                    elif item["type"] == 1:
                         try:
                             result.append(address(item["data"]))
                         except ValueError:
-                            continue
+                            complete = False
         except (*NETWORK_ERRORS, KeyError, TypeError, AttributeError):
-            return []
-        return result
+            return Discovery([], False)
+        return Discovery(result, bool(result) and complete)
 
     answers = await asyncio.gather(*(fetch(url) for url in DOH))
-    return list(dict.fromkeys(ip for group in answers for ip in group))[:16]
+    ips = list(dict.fromkeys(ip for answer in answers for ip in answer.ips))
+    return Discovery(ips[:16], len(ips) <= 16 and all(a.complete for a in answers))
 
 
 async def probe(session, c, ip):
@@ -178,9 +196,12 @@ async def transaction(router, old, new, verify):
         return result
 
 
-async def check(c, router, web):
+async def check(c, router, web, guard):
     host = name(c["hostname"])
     old = await router.current()
+    strict = c.get("strict_dns", False)
+    if not strict or not c["apply"]:
+        await guard.reset_strict(host)
     limit = c.get("max_active", 1)
     result = {
         "current_ips": list(old),
@@ -213,11 +234,15 @@ async def check(c, router, web):
         answers = await router_dns(c["router"], host)
         result["dns_ips"] = sorted(answers)
         return bool(answers) and (
-            answers == set(ips) if c.get("strict_dns") else answers.issubset(ips)
+            answers == set(ips) if strict else answers.issubset(ips)
         )
 
+    strict_mismatch = False
+
     async def verify(ips):
+        nonlocal strict_mismatch
         if not await dns_matches(ips):
+            strict_mismatch = strict
             return False
         for ip in ips:
             if not await probe(web, c, ip):
@@ -231,7 +256,11 @@ async def check(c, router, web):
     follow = c.get("follow", False)
     choices = manual.copy()
     if c["discover"] and (follow or len(healthy) < limit):
-        choices.extend(await discover(web, host))
+        discovery = await discover(web, host)
+        choices.extend(discovery.ips)
+        if not discovery.complete:
+            result["discovery_incomplete"] = True
+            follow = False
     target = [ip for ip in healthy if not follow or not choices or ip in choices][
         :limit
     ]
@@ -243,14 +272,23 @@ async def check(c, router, web):
     if not target:
         return result | {"status": "no_candidate"}
     if set(target) == set(old):
+        await guard.reset_strict(host)
         matches = await dns_matches(old) or await dns_matches(old)
         return result | {"status": "healthy" if matches else "dns_mismatch"}
     result.update(candidate_ips=target, candidate_ip=target[0])
-    if not c["apply"]:
+    if not c["apply"] or guard.pending is not None:
         return result | {"status": "proposed"}
+    if strict and guard.strict.get(host) == [list(old), sorted(target)]:
+        await dns_matches(old)
+        return result | {"status": "dns_mismatch", "strict_retry_paused": True}
     if await router.current() != old:
         return result | {"status": "changed_externally"}
+    await guard.begin(host, old, target)
     state = await transaction(router, old, tuple(target), verify)
+    if state != "rollback_failed":
+        await guard.finish(strict_mismatch=strict_mismatch)
+        if strict_mismatch:
+            result["strict_retry_paused"] = True
     if state == "updated":
         actual = router.recoverable[-1]
         result.update(current_ips=list(actual), current_ip=actual[0])
@@ -261,7 +299,7 @@ async def check(c, router, web):
     return result | {"status": state}
 
 
-async def run(c):
+async def run(c, guard):
     validate(c)
     async with (
         router_session() as private,
@@ -273,4 +311,4 @@ async def run(c):
     ):
         router = Router(private, c)
         await router.login(c["username"], c["password"])
-        return await check(c, router, web)
+        return await check(c, router, web, guard)

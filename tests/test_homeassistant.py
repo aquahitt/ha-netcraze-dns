@@ -103,3 +103,128 @@ async def test_add_another_domain(tmp_path, monkeypatch):
     assert result["data"]["candidates"] == data["candidates"]
     flow.async_set_unique_id.assert_awaited_once_with("192.168.0.1_video.example.org")
     await hass.async_stop(force=True)
+
+
+def make_entry(ip, hostname):
+    return config_entries.ConfigEntry(
+        data=dict(
+            router=ip,
+            tls=False,
+            username="user",
+            password="secret",
+            hostname=hostname,
+            scheme="https",
+            path="/",
+            apply=True,
+            interval=30,
+            max_active=2,
+            candidates="8.8.8.8",
+            discover=False,
+        ),
+        discovery_keys=MappingProxyType({}),
+        domain=integration.DOMAIN,
+        version=1,
+        minor_version=1,
+        state=config_entries.ConfigEntryState.SETUP_IN_PROGRESS,
+        options={},
+        source="user",
+        subentries_data=None,
+        title=hostname,
+        unique_id=f"{ip}_{hostname}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_router_pause_restart_and_repair(tmp_path, monkeypatch):
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.netcraze_dns import monitor as m
+    from custom_components.netcraze_dns.router import Router
+
+    ip = "192.168.0.1"
+    affected = "media.example.org"
+    other = "other.example.org"
+    old = ("1.1.1.1",)
+    new = ("1.1.1.1", "8.8.8.8")
+    records = {}
+    writes = []
+    saved = []
+
+    async def current(router):
+        return records.get((router.base, router.host), old)
+
+    async def replace(router, expected, target):
+        writes.append(router.base)
+        if router.host == affected:
+            records[router.base, router.host] = (*target, "9.9.9.9")
+            raise TimeoutError
+        router.recoverable = (target,)
+        records[router.base, router.host] = target
+        return target
+
+    async def save(router):
+        saved.append(router.base)
+
+    monkeypatch.setattr(Router, "login", AsyncMock())
+    monkeypatch.setattr(Router, "current", current)
+    monkeypatch.setattr(Router, "replace", replace)
+    monkeypatch.setattr(Router, "save", save)
+    monkeypatch.setattr(m, "probe", AsyncMock(return_value=True))
+    monkeypatch.setattr(m, "router_dns", AsyncMock(return_value=set(new)))
+    monkeypatch.setattr(
+        config_entries.ConfigEntries, "async_forward_entry_setups", AsyncMock()
+    )
+
+    async def setup(hass, entry):
+        assert await integration.async_setup_entry(hass, entry)
+        return entry.runtime_data.data
+
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    first = make_entry(ip, affected)
+    result = await setup(hass, first)
+    assert result["status"] == "rollback_failed"
+    assert result["writes_paused"]
+    await first.runtime_data.async_shutdown()
+    await hass.async_stop(force=True)
+
+    # A different domain starts first on the next HA boot.
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    sibling = make_entry(ip, other)
+    result = await setup(hass, sibling)
+    assert result["writes_paused"] and result["candidate_ips"] == list(new)
+    assert writes == ["http://" + ip] and not saved
+    independent = make_entry("192.168.0.2", other)
+    assert (await setup(hass, independent))["status"] == "updated"
+    assert saved == ["http://192.168.0.2"]
+
+    from custom_components.netcraze_dns import repairs
+
+    issues = ir.async_get(hass)
+    issue = issues.async_get_issue(integration.DOMAIN, "paused_" + ip)
+    assert issue.is_fixable and "secret" not in str(issue.data)
+    monkeypatch.setattr(
+        config_entries.ConfigEntries,
+        "async_entries",
+        lambda *args, **kwargs: [sibling, independent],
+    )
+    flow = await repairs.async_create_fix_flow(hass, issue.issue_id, issue.data)
+    flow.hass = hass
+    form = await flow.async_step_init()
+    assert "9.9.9.9" in form["description_placeholders"]["current"]
+    records["http://" + ip, affected] = old
+    result = await flow.async_step_confirm({})
+    assert result["errors"]["base"] == "changed"
+    assert (await sibling.runtime_data.update_method())["writes_paused"]
+    with patch.object(Router, "current", AsyncMock(side_effect=TimeoutError)):
+        result = await flow.async_step_confirm({})
+        assert result["errors"]["base"] == "cannot_connect"
+    assert (await sibling.runtime_data.update_method())["writes_paused"]
+    assert (await flow.async_step_confirm({}))["type"] == "create_entry"
+    assert saved == ["http://192.168.0.2"]
+    assert (await sibling.runtime_data.update_method())["status"] == "updated"
+    assert saved == ["http://192.168.0.2", "http://" + ip]
+    await independent.runtime_data.async_shutdown()
+    await sibling.runtime_data.async_shutdown()
+    await hass.async_stop(force=True)

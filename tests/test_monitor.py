@@ -112,32 +112,32 @@ def fake(monkeypatch):
         return {router.ip} if host == HOST else {OLD}
 
     monkeypatch.setattr(m, "router_dns", resolve)
-    monkeypatch.setattr(m, "discover", AsyncMock(return_value=[NEW]))
+    monkeypatch.setattr(m, "discover", AsyncMock(return_value=m.Discovery([NEW], True)))
     monkeypatch.setattr(m, "probe", AsyncMock(return_value=True))
     return router
 
 
 @pytest.mark.asyncio
-async def test_healthy_and_follow(fake):
-    assert (await m.check(CONFIG, fake, None))["status"] == "healthy"
+async def test_healthy_and_follow(fake, guard):
+    assert (await m.check(CONFIG, fake, None, guard))["status"] == "healthy"
     m.discover.assert_not_called()
-    assert (await m.check(CONFIG | {"follow": True}, fake, None))[
+    assert (await m.check(CONFIG | {"follow": True}, fake, None, guard))[
         "status"
     ] == "proposed"
     assert not fake.changes
 
 
 @pytest.mark.asyncio
-async def test_conflict(fake):
+async def test_conflict(fake, guard):
     c = CONFIG | {"apply": True, "avoid": "other.org, 9.0.0.0/8"}
-    assert (await m.check(c, fake, None))["status"] == "updated"
+    assert (await m.check(c, fake, None, guard))["status"] == "updated"
     assert fake.ip == NEW and fake.saved == [NEW]
-    assert (await m.check(c, fake, None))["status"] == "healthy"
+    assert (await m.check(c, fake, None, guard))["status"] == "healthy"
     assert fake.changes == [NEW]
 
 
 @pytest.mark.asyncio
-async def test_manual_only(fake):
+async def test_manual_only(fake, guard):
     fake.ip = None
     c = CONFIG | {
         "apply": True,
@@ -145,24 +145,24 @@ async def test_manual_only(fake):
         "candidates": OLD + "," + NEW,
         "avoid": "1.1.0.0/16",
     }
-    assert (await m.check(c, fake, None))["status"] == "updated"
+    assert (await m.check(c, fake, None, guard))["status"] == "updated"
     m.discover.assert_not_called()
     assert fake.ip == NEW
 
 
 @pytest.mark.asyncio
-async def test_no_candidate(fake):
+async def test_no_candidate(fake, guard):
     m.probe.return_value = False
-    assert (await m.check(CONFIG | {"apply": True}, fake, None))[
+    assert (await m.check(CONFIG | {"apply": True}, fake, None, guard))[
         "status"
     ] == "no_candidate"
     assert fake.changes == []
 
 
 @pytest.mark.asyncio
-async def test_rollback(fake):
+async def test_rollback(fake, guard):
     m.probe.side_effect = [False, False, True, False]
-    assert (await m.check(CONFIG | {"apply": True}, fake, None))[
+    assert (await m.check(CONFIG | {"apply": True}, fake, None, guard))[
         "status"
     ] == "rolled_back"
     assert fake.changes == [NEW, OLD]
@@ -206,7 +206,7 @@ async def test_discovery(monkeypatch):
         monkeypatch.setattr(
             m, "DOH", [str(server.make_url("/fail")), str(server.make_url("/answer"))]
         )
-        assert await m.discover(session, HOST) == [NEW]
+        assert await m.discover(session, HOST) == m.Discovery([NEW], False)
 
 
 @pytest.mark.asyncio
@@ -291,18 +291,20 @@ async def test_protocol():
 
 
 @pytest.mark.asyncio
-async def test_one_transient_failure(fake):
+async def test_one_transient_failure(fake, guard):
     m.probe.side_effect = [False, True]
-    assert (await m.check(CONFIG | {"apply": True}, fake, None))["status"] == "healthy"
+    assert (await m.check(CONFIG | {"apply": True}, fake, None, guard))[
+        "status"
+    ] == "healthy"
     assert not fake.changes
 
 
 @pytest.mark.asyncio
-async def test_unresolved_exclusion_blocks_writes(fake, monkeypatch):
+async def test_unresolved_exclusion_blocks_writes(fake, guard, monkeypatch):
     monkeypatch.setattr(m, "router_dns", AsyncMock(return_value=set()))
     with pytest.raises(RouterError):
         await m.check(
-            CONFIG | {"apply": True, "avoid": "missing.example.org"}, fake, None
+            CONFIG | {"apply": True, "avoid": "missing.example.org"}, fake, None, guard
         )
     assert not fake.changes
 

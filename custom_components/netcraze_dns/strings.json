@@ -4,7 +4,7 @@
     "step": {
       "domain": {
         "title": "Add hostname",
-        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
+        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration. The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
         "data": {
           "router": "Router LAN IPv4",
           "tls": "HTTPS for router (trusted certificate)",
@@ -47,7 +47,7 @@
     "step": {
       "init": {
         "title": "Checks and updates",
-        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration.The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
+        "description": "Leave automatic writes off for monitoring. Discovery sends the name to Google and Cloudflare. Disable it for private names. Writes save the entire running router configuration. The limit covers the entire static A record set. Lowering it removes excess records. Some routers return only one IP.",
         "data": {
           "scheme": "Website protocol",
           "port": "Website port (0 for default)",
@@ -67,6 +67,28 @@
     },
     "error": {
       "invalid_input": "Check addresses, hostname, paths and exclusions. Manual mode needs an IPv4 list."
+    }
+  },
+  "issues": {
+    "writes_paused": {
+      "title": "DNS writes paused on {router}",
+      "description": "The change for {host} at {at} could not be confirmed. Previous addresses: {old}. All domains on this router are monitored without writes.",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Resume DNS writes on {router}?",
+            "description": "Check **{host}** in Web CLI after the operation at {at}. Verify address order and correct any unintended changes before proceeding.\n\nBefore: {old}  \nLast read: {current}\n\nConfirm only after checking the entire running configuration. This resumes automatic writes for all enabled domains on this router. The next save includes all running settings."
+          }
+        },
+        "error": {
+          "cannot_connect": "Could not read the router. Check access and retry. Writes remain paused.",
+          "changed": "The addresses have changed or were not shown before. Check the latest list before confirming."
+        },
+        "abort": {
+          "stale": "This request is no longer current. Check the latest issue in Repairs.",
+          "journal_error": "Cannot access the write journal. Check storage and the Home Assistant logs."
+        }
+      }
     }
   }
 }
