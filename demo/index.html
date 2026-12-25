@@ -30,11 +30,11 @@
         >
       </nav>
     </header>
-    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.5.0</div>
-    <h1>Сработает ли запасной IP?</h1>
+    <div class="tag">ИНТЕРАКТИВНОЕ ДЕМО &nbsp; / &nbsp; 0.6.0</div>
+    <h1>Почему ночью изменился DNS?</h1>
     <p>
-      Проверьте запасной адрес без переключения или посмотрите, когда Home
-      Assistant сообщит о доступной замене.
+      Введите свои адреса и сравните три сценария. Сейчас сайт доступен во всех
+      трёх случаях. История покажет, что произошло до этого.
     </p>
     <p class="note">
       <strong>Только симуляция.</strong> Демо не отправляет и не сохраняет
@@ -68,7 +68,7 @@
           <p id="privacy"></p>
           <div class="pair" id="addresses">
             <label
-              >Текущий IPv4<input
+              >Исходный IPv4<input
                 id="current"
                 value="10.0.0.11"
                 autocomplete="off"
@@ -120,6 +120,7 @@
       <section id="simulation">
         <h2><small>02</small> Выберите сценарий</h2>
         <div id="cases" role="group" aria-label="Сценарий">
+          <button data-case="history">История DNS</button>
           <button data-case="reserve">Проверка резерва</button>
           <button data-case="incident">Замена появилась</button>
           <button data-case="ok">Всё работает</button>
@@ -150,6 +151,15 @@
             <button id="test-reserve" class="primary" hidden>
               Проверить запасной IP
             </button>
+            <div id="history-panel" hidden>
+              <label for="history-type">Что произошло ночью</label>
+              <select id="history-type">
+                <option value="timeout">Основной IP не ответил</option>
+                <option value="policy">Изменился список IP</option>
+                <option value="rollback">Три отката подряд</option>
+              </select>
+              <div id="history-log"></div>
+            </div>
             <div id="notice"></div>
             <ol id="timeline" hidden></ol>
             <button id="recover" class="primary" hidden>

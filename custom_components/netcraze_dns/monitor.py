@@ -183,7 +183,7 @@ async def probe(session, c, ip):
     return Probe(http_status=200)
 
 
-async def transaction(router, old, new, verify):
+async def transaction(router, old, new, verify, *, operation=None):
     """Never overwrite an unrelated concurrent edit or blindly replay a failed write."""
     saving = False
     try:
@@ -199,6 +199,10 @@ async def transaction(router, old, new, verify):
         await router.save()
         return "updated"
     except (Exception, asyncio.CancelledError) as error:
+        if saving and operation is not None:
+            operation["failure"] = dict(
+                reason="save_failed", stage="router", http_status=None
+            )
         try:
             current = await router.current()
             if current != old:
@@ -288,6 +292,26 @@ async def _select(c, host, old, manual, web, result, test_ip):
             break
         if ip not in old and await test_ip(ip, "candidate"):
             target.append(ip)
+    # Record why each existing IP would be removed before verification replaces
+    # the public reason. A rejected candidate never explains a successful change.
+    if target and set(target) != set(old):
+        causes = []
+        for item in result["_checks"]:
+            ip = item["ip"]
+            if item["role"] != "current" or ip in target:
+                continue
+            if not item["ok"]:
+                causes.append(
+                    {k: item[k] for k in ("ip", "reason", "stage", "http_status")}
+                )
+            else:
+                why = "follow" if follow and choices and ip not in choices else "limit"
+                causes.append(
+                    dict(ip=ip, reason=why, stage="selection", http_status=None)
+                )
+        if len(target) > len(old):
+            causes.append(dict(reason="add", stage="selection", http_status=None))
+        result["_causes"] = causes
     if target and set(target) != set(old) and len(healthy) == len(old):
         why = (
             "limit"
@@ -366,7 +390,12 @@ async def check(c, router, web, guard, *, preview=False, approve=None):
             return False
         for ip in ips:
             if not await test_ip(ip, "verify"):
+                operation["failure"] = {
+                    k: result["_checks"][-1][k]
+                    for k in ("ip", "stage", "reason", "http_status")
+                }
                 return False
+        operation["verified"] = True
         return True
 
     target = await _select(c, host, old, manual, web, result, test_ip)
@@ -403,13 +432,28 @@ async def check(c, router, web, guard, *, preview=False, approve=None):
         await guard.finish()
         return finish("proposed")
     result.update(stage="router", reason="write_failed", http_status=None)
-    state = await transaction(router, old, tuple(target), verify)
+    operation = dict(
+        old=list(old),
+        target=list(target),
+        mode="once" if approve is not None else "auto",
+        verified=False,
+        causes=result.pop("_causes"),
+        failure=None,
+    )
+    state = await transaction(router, old, tuple(target), verify, operation=operation)
+    operation["outcome"] = state
+    if state != "updated" and operation["failure"] is None:
+        operation["failure"] = {
+            k: result[k] for k in ("stage", "reason", "http_status")
+        }
+    result["_operation"] = operation
     if state != "rollback_failed":
         await guard.finish(strict_mismatch=strict_mismatch)
         if strict_mismatch:
             result["strict_retry_paused"] = True
     if state == "updated":
         actual = router.recoverable[-1]
+        operation["target"] = list(actual)
         result.update(
             current_ips=list(actual), current_ip=actual[0], pinned_count=len(actual)
         )

@@ -85,7 +85,8 @@
           "inspect": "Check without writing",
           "apply_once": "Apply proposal once",
           "settings": "Domain settings and notifications",
-          "reserve": "Check reserve IP"
+          "reserve": "Check reserve IP",
+          "history": "Last DNS change"
         }
       },
       "settings": {
@@ -129,6 +130,10 @@
       "reserve_result": {
         "title": "Reserve IP · {host}",
         "description": "**{status}** · {time}\n\n{checks}\n\n{action}\n\nThis check does not change DNS or sensor state. Results apply to the HA host."
+      },
+      "history": {
+        "title": "DNS history · {host}",
+        "description": "{warning}\n\n{history}\n\nOnly operations by this integration are shown. The arrow points to the target set. Use the read-only check to see current records."
       }
     },
     "error": {

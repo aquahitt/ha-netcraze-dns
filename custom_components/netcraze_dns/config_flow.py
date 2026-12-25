@@ -373,7 +373,7 @@ class DNSOptions(config_entries.OptionsFlow):
         entry = self.config_entry
         choices = []
         if entry.state is config_entries.ConfigEntryState.LOADED:
-            choices.append("inspect")
+            choices.extend(("inspect", "history"))
             if supports_reserve({**entry.data, **entry.options}):
                 choices.append("reserve")
             if not entry.options.get("apply", entry.data["apply"]):
@@ -427,6 +427,49 @@ class DNSOptions(config_entries.OptionsFlow):
         if coordinator is None or not self._current(coordinator):
             return self.async_abort(reason="stale")
         return self._result(await coordinator.manual())
+
+    async def async_step_history(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(title="", data=self.config_entry.options)
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        if coordinator is None or not self._current(coordinator):
+            return self.async_abort(reason="stale")
+        ru = self.hass.config.language.startswith("ru")
+        guard = coordinator.guard
+        history = coordinator.history
+        warnings = []
+        async with guard.lock:
+            try:
+                await guard.load()
+            except (HomeAssistantError, OSError):
+                warnings.append(
+                    "Журнал защиты недоступен. Проверьте хранилище HA."
+                    if ru
+                    else "Write journal unavailable. Check HA storage."
+                )
+            if guard.pending:
+                warnings.append(
+                    "Запись остановлена. Сначала откройте «Исправления» в HA."
+                    if ru
+                    else "Writes paused. Open Repairs in HA first."
+                )
+            await history.load()
+            if history.error:
+                warnings.append(
+                    "История неполна. Проверьте хранилище HA."
+                    if ru
+                    else "History incomplete. Check HA storage."
+                )
+            text = history.render(ru)
+        return self.async_show_form(
+            step_id="history",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "host": coordinator.settings["hostname"],
+                "warning": " ".join(warnings),
+                "history": text,
+            },
+        )
 
     async def async_step_reserve(self, user_input=None):
         coordinator = getattr(self.config_entry, "runtime_data", None)

@@ -104,6 +104,7 @@ async def test_menu_and_inspection(setup):
     s = setup
     assert (await s.flow.async_step_init())["menu_options"] == [
         "inspect",
+        "history",
         "reserve",
         "apply_once",
         "settings",
@@ -287,6 +288,7 @@ def test_translation_keys_and_placeholders():
         "settings",
         "apply_once",
         "inspect",
+        "history",
         "reserve",
     }
     assert set(options["settings"]["data"]) == {str(k) for k in config_flow.fields({})}
@@ -722,3 +724,122 @@ def test_reserve_dialog_paragraphs(lang):
         "description"
     ]
     assert "\n\n{checks}\n\n{action}" in template
+
+
+@pytest.mark.asyncio
+async def test_history_empty_inspection_no_writes(setup, monkeypatch):
+    s = setup
+    before = s.entry.runtime_data.data.copy()
+    login = AsyncMock(side_effect=AssertionError)
+    monkeypatch.setattr(Router, "login", login)
+    manager = s.hass.config_entries.options
+    monkeypatch.setattr(
+        type(manager),
+        "async_create_flow",
+        AsyncMock(return_value=config_flow.DNSOptions()),
+    )
+    menu = await manager.async_init(s.entry.entry_id)
+    form = await manager.async_configure(menu["flow_id"], {"next_step_id": "history"})
+    assert form["step_id"] == "history"
+    assert "Нет сведений" in form["description_placeholders"]["history"]
+    await manager.async_configure(menu["flow_id"], {})
+    login.assert_not_called()
+    assert not s.changes and not s.saved and before == s.entry.runtime_data.data
+
+
+@pytest.mark.asyncio
+async def test_history_once_notification_reload_and_privacy(setup):
+    from custom_components.netcraze_dns.diagnostics import (
+        async_get_config_entry_diagnostics,
+    )
+    from custom_components.netcraze_dns.sensor import DNSSensorEntity
+
+    s = setup
+    co = s.entry.runtime_data
+    await s.flow.async_step_apply_once()
+    await s.flow.async_step_confirm({"confirm": True})
+    data = co.data
+    assert data["reason"] == "updated" and data["last_change_reason"] == "timeout"
+    assert ".." not in data["notice_message"]
+    assert "тайм-аут" in data["notice_message"] and "Разов" in data["notice_message"]
+    assert all(item not in data["notice_message"] for item in (A, B, "private-secret"))
+    assert "_operation" not in DNSSensorEntity(s.entry).extra_state_attributes
+    assert A not in str(await async_get_config_entry_diagnostics(s.hass, s.entry))
+    assert (await co.poll())["last_change_at"] == data["checked_at"]
+    history = (await s.flow.async_step_history())["description_placeholders"]["history"]
+    assert A in history and B in history and "тайм-аут" in history
+    assert "Разов" in history and "private-secret" not in history
+    assert history.count(data["checked_at"]) == 1
+    assert s.saved == [(B,)]
+
+
+@pytest.mark.asyncio
+async def test_history_auto_rollback_repeats_and_recovers(setup, monkeypatch):
+    s = setup
+    co = s.entry.runtime_data
+    object.__setattr__(s.entry, "options", MappingProxyType({"apply": True}))
+    co.settings["apply"] = True
+
+    async def replace(router, expected, target):
+        router.recoverable = (target,)
+        s.records = target
+        return target
+
+    monkeypatch.setattr(Router, "replace", replace)
+
+    async def dns(ip, host):
+        return s.excluded if host == "other.example.org" else {A}
+
+    monkeypatch.setattr(monitor, "router_dns", dns)
+    # Reloading a notification store or a history view must not cause another write.
+    co.notices.state = {}
+    one = await co.poll()
+    assert one["status"] == "rolled_back" and one["rollback_count"] == 1
+    await co.manual()
+    two = await co.poll()
+    assert two["rollback_count"] == 2 and two["notice"] == "problem"
+    assert (
+        "2" in two["notice_message"]
+        and "DNS" in two["notice_message"]
+        and A not in two["notice_message"]
+    )
+    assert "Откатов подряд" in two["next_action"]
+    three = await co.poll()
+    assert three["rollback_count"] == 3 and "notice" not in three
+    text = (await s.flow.async_step_history())["description_placeholders"]["history"]
+    assert "Авто" in text and "3" in text and "DNS" in text
+    assert s.records == (A,) and not s.saved
+    s.bad.clear()
+    result = await co.poll()
+    assert result["rollback_count"] == 0 and result["notice"] == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_pending_journal_has_priority(setup):
+    s = setup
+    co = s.entry.runtime_data
+    await co.guard.begin("other.example.org", (A,), (C,))
+    info = (await s.flow.async_step_history())["description_placeholders"]
+    assert "Исправления" in info["warning"] and "other.example.org" not in str(info)
+    assert co.guard.pending and not s.saved
+
+
+@pytest.mark.asyncio
+async def test_store_failure_does_not_retry_or_undo(setup, monkeypatch):
+    s = setup
+    co = s.entry.runtime_data
+    original = type(co.history.store).async_save
+
+    async def fail(store, *args, **kwargs):
+        if store is co.history.store:
+            raise OSError("disk unavailable")
+        return await original(store, *args, **kwargs)
+
+    monkeypatch.setattr(type(co.history.store), "async_save", fail)
+    await s.flow.async_step_apply_once()
+    await s.flow.async_step_confirm({"confirm": True})
+    assert s.saved == [(B,)] and co.data["status"] == "updated" and not co.guard.pending
+    assert co.data["history_error"]
+    assert (await s.flow.async_step_history())["description_placeholders"]["warning"]
+    await co.poll()
+    assert s.saved == [(B,)]

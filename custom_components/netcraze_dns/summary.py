@@ -19,6 +19,7 @@ _REASON = {
         "запись изменилась во время проверки",
         "record changed during check",
     ),
+    "save_failed": ("не удалось подтвердить сохранение", "save could not be confirmed"),
     "write_failed": ("ошибка изменения или сохранения", "update or save failed"),
     "order_changed": (
         "роутер изменил порядок адресов",

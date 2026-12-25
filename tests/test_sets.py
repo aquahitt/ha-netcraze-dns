@@ -495,3 +495,95 @@ async def test_one_shot_rolls_back_if_written_order_changes(guard, device, monke
     )
     assert result["status"] == "rolled_back" and device.records[HOST] == [A]
     assert not device.saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,cause",
+    [
+        ("timeout", "timeout"),
+        ("follow", "follow"),
+        ("limit", "limit"),
+        ("excluded", "excluded"),
+        ("new", "add"),
+        ("extend", "add"),
+        ("skipped", "add"),
+    ],
+)
+async def test_record_exact_trigger(device, guard, monkeypatch, scenario, cause):
+    cfg = dict(CFG, max_active=1)
+    if scenario == "timeout":
+        monkeypatch.setattr(
+            m,
+            "probe",
+            AsyncMock(
+                side_effect=[
+                    m.Probe(reason="timeout"),
+                    m.Probe(reason="timeout"),
+                    m.Probe(),
+                    m.Probe(),
+                ]
+            ),
+        )
+    if scenario == "limit":
+        device.records[HOST] = [A, B]
+    if scenario == "follow":
+        cfg.update(candidates=B, follow=True)
+    if scenario == "excluded":
+        cfg.update(avoid=A)
+    if scenario in ("new", "skipped"):
+        device.records[HOST] = []
+    if scenario == "skipped":
+        cfg.update(avoid=A)
+    if scenario == "extend":
+        cfg.update(max_active=2)
+    old = list(device.records[HOST])
+    result = await m.check(cfg, device, None, guard)
+    assert result["status"] == "updated" and result["reason"] == "updated"
+    op = result["_operation"]
+    assert op["old"] == old and op["target"] == device.records[HOST]
+    assert op["causes"][0]["reason"] == cause and op["mode"] == "auto"
+    assert op["outcome"] == "updated" and not op["failure"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_reasons_and_save_failure(device, guard, monkeypatch):
+    device.records[HOST] = [A, B, C]
+
+    async def probe(web, c, ip):
+        return m.Probe("asset", "http_status", 404) if ip == A else m.Probe()
+
+    monkeypatch.setattr(m, "probe", probe)
+    device.save = AsyncMock(side_effect=[TimeoutError, None])
+    result = await m.check(dict(CFG, max_active=1, avoid=B), device, None, guard)
+    op = result["_operation"]
+    assert [x["reason"] for x in op["causes"]] == ["http_status", "excluded"]
+    assert op["causes"][0]["http_status"] == 404 and op["causes"][0]["stage"] == "asset"
+    assert (
+        op["failure"]["reason"] == "save_failed" and result["status"] == "rolled_back"
+    )
+
+
+@pytest.mark.asyncio
+async def test_save_failure_records_verified_not_saved(device, guard):
+    device.save = AsyncMock(side_effect=[TimeoutError, None])
+    data = await m.check(CFG, device, None, guard)
+    assert data["_operation"]["verified"] is True
+    assert data["_operation"]["outcome"] == "rolled_back"
+    assert data["_operation"]["failure"]["reason"] == "save_failed"
+
+
+@pytest.mark.asyncio
+async def test_rollback_repeat_signature_distinguishes_verification_ip(
+    device, guard, monkeypatch
+):
+    async def probe(web, c, ip):
+        if len(device.records[HOST]) == 2 and ip == B:
+            return m.Probe("page", "timeout")
+        return m.Probe()
+
+    monkeypatch.setattr(m, "probe", probe)
+    result = await m.check(CFG, device, None, guard)
+    op = result["_operation"]
+    assert not op["verified"] and op["failure"]["ip"] == B
+    assert op["failure"]["reason"] == "timeout" and op["outcome"] == "rolled_back"

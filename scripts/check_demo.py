@@ -46,6 +46,18 @@ def check(browser, url, width):
     assert page.inner_text("#status") == "healthy"
     page.click("#reset")
     assert page.input_value("#source") == "manual"
+    page.click("[data-case=history]")
+    assert "тайм-аут" in page.inner_text("#history-log").lower()
+    page.select_option("#history-type", "policy")
+    assert "списк" in page.inner_text("#history-log")
+    page.select_option("#history-type", "rollback")
+    assert "Откатов подряд" in page.inner_text("#history-log")
+    assert page.inner_text("#dns") == "10.0.0.12"
+    assert not page.is_visible("#apply") and not page.is_visible("#automatic")
+    page.fill("#backup", "10.0.0.21")
+    assert "10.0.0.21" in page.inner_text("#history-log")
+    assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    page.click("#reset")
     page.click("[data-case=reserve]")
     page.click("#test-reserve")
     assert page.inner_text("#status") == "healthy" and "404" in page.inner_text(
@@ -113,7 +125,8 @@ def check(browser, url, width):
         page.fill("#" + key, good)
         assert page.is_visible("#result")
     page.click("#reset")
-    assert page.inner_text("#status") == "proposed"
+    assert page.inner_text("#status") == "healthy"
+    assert page.input_value("#history-type") == "timeout"
     assert not page.is_checked("#alerts")
     assert page.url == url
     allowed = {

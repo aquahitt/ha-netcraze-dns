@@ -12,6 +12,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .guard import WriteGuard
+from .history import History, operation_message, streak_text
 from .monitor import NETWORK_ERRORS, ExclusionError, check_reserve, run
 from .notifications import Notifications
 from .router import LoginError, RouterError, router_address
@@ -54,6 +55,7 @@ class DNSCoordinator(DataUpdateCoordinator):
 
     def __init__(self, hass, entry):
         self.settings = {**entry.data, **entry.options}
+        self.history = History(hass, entry.entry_id)
         self.notices = Notifications(hass, entry.entry_id)
         self.guard = router_guard(hass, self.settings["router"])
         super().__init__(
@@ -139,6 +141,16 @@ class DNSCoordinator(DataUpdateCoordinator):
         result.update(
             explanation=explanation(result, ru), next_action=describe(result, ru)
         )
+        if not preview and not (approve is not None and result["status"] == "proposed"):
+            await self.history.record(result)
+            if "_operation" in result:
+                result["explanation"] = operation_message(result, ru)
+            if result["status"] == "rolled_back" and result["rollback_count"] > 1:
+                result["next_action"] = (
+                    streak_text(result["rollback_count"], ru)
+                    + " "
+                    + result["next_action"]
+                )
         return result
 
 
@@ -151,6 +163,9 @@ async def async_setup_entry(hass, entry):
 
 
 async def _reload(hass, entry):
+    coordinator = entry.runtime_data
+    async with coordinator.guard.lock:
+        await coordinator.history.reset()
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -159,4 +174,5 @@ async def async_unload_entry(hass, entry):
 
 
 async def async_remove_entry(hass, entry):
+    await History(hass, entry.entry_id).store.async_remove()
     await Notifications(hass, entry.entry_id).store.async_remove()
